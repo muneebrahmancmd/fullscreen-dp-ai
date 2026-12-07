@@ -1,0 +1,8 @@
+node_modules
+**/node_modules
+.git
+**/dist
+.wwebjs_auth
+.wwebjs_cache
+db.json
+*.log
