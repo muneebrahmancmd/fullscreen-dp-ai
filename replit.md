@@ -41,7 +41,7 @@ A full-stack web app that sets your WhatsApp profile picture in fullscreen 3:4 m
 
 ## Product
 
-- Google OAuth login → access code gate (code: muneebrahman56) → main app
+- Google OAuth login → access code gate (set `ACCESS_CODE` in the server environment; use a different value for each deployment) → main app
 - User uploads photo + enters WhatsApp number → pairing code shown → profile picture set
 - Real-time step-by-step progress via Socket.io
 - Sharp processes image to 1080×1440 fit:contain with black background
