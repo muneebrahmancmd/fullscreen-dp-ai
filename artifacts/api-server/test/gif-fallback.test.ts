@@ -499,3 +499,121 @@ test("viewer fetch asks for a fresh copy (no-store, no-cache) so a CDN cache can
     globalThis.fetch = orig;
   }
 });
+
+// ── Round 5: burst mode, burst fallback, proof log, raw-format experiment ──
+
+import { burstFrameIndices } from "../src/lib/dp-proof.js";
+
+function proofOf(sent: { event: string; payload: any }[]): any {
+  const p = events(sent, "proof")[0];
+  assert.ok(p, "a proof event is emitted at the end of every session");
+  return p.json;
+}
+
+test("burst mode: 4 changes 2.75 s apart, then a 75 s hold, repeating (exact gap pattern)", async () => {
+  const r = await run(() => "ok", { pacing: "burst", gifSessionMs: 300_000 });
+  assert.equal(r.outcome.ok, true);
+  const gaps: number[] = [];
+  for (let i = 1; i < r.sock.times.length; i++) gaps.push(r.sock.times[i]! - r.sock.times[i - 1]!);
+  assert.ok(gaps.length >= 8, "enough changes to see two bursts");
+  gaps.forEach((g, i) => assert.equal(g, (i + 1) % 4 === 0 ? 75_000 : 2_750, "gap " + i + " is " + ((i + 1) % 4 === 0 ? "the hold" : "the 2.75 s spacing")));
+});
+
+test("burst mode cycles 4 story-arc frames (evenly spread across the loop), not the full loop", async () => {
+  const r = await run(() => "ok", { pacing: "burst", gifSessionMs: 120_000 });
+  const want = await expectedColours(10);
+  const pick = burstFrameIndices(want.length);
+  assert.equal(pick.length, 4);
+  for (let i = 0; i < 8; i++) {
+    assert.equal(await colourOf(r.sock.uploads[i]!.bytes), want[pick[i % 4]!], "upload " + (i + 1) + " is story frame " + ((i % 4) + 1));
+  }
+});
+
+test("burst invariant: never more than 5 attempts in any 60 s window over a full 600 s session", async () => {
+  const r = await run(() => "ok", { pacing: "burst", gifSessionMs: 600_000 });
+  const t = r.sock.times;
+  for (let i = 0; i < t.length; i++) {
+    const inWindow = t.filter((x) => x >= t[i]! && x < t[i]! + 60_000).length;
+    assert.ok(inWindow <= MAX_ATTEMPTS_PER_60S, "window from " + t[i] + " has " + inWindow);
+  }
+  assert.equal(successOf(r.sent).sessionSeconds, 600);
+});
+
+test("burst rate-overlimit: falls back to the safe 15 s cadence and logs mode-fallback in the proof", async () => {
+  const r = await run((n) => (n === 3 ? "rate-overlimit" : "ok"), { pacing: "burst", gifSessionMs: 300_000 });
+  assert.equal(r.outcome.ok, true, "the session continues after the fallback");
+  const proof = proofOf(r.sent);
+  assert.equal(proof.burstFellBack, true);
+  assert.ok(proof.events.some((e: any) => e.kind === "mode-fallback" && e.from === "burst" && e.to === "safe-15s"));
+  // Gaps after the limit (the 60 s hold on the same frame, then 15 s steps) must be 15 s apart from frame 5 onward.
+  const later = r.sock.times.slice(4);
+  for (let i = 1; i < later.length; i++) assert.equal(later[i]! - later[i - 1]!, 15_000, "after fallback, gap " + i + " is 15 s");
+  assert.equal(successOf(r.sent).reason, "time-limit");
+});
+
+test("burst auto-stop: a second rate-overlimit ends the session (burst-rate-stop), then unlink", async () => {
+  const r = await run((n) => (n === 3 || n === 4 ? "rate-overlimit" : "ok"), { pacing: "burst", gifSessionMs: 600_000 });
+  assert.equal(r.outcome.ok, true);
+  const s = successOf(r.sent);
+  assert.equal(s.reason, "burst-rate-stop");
+  assert.equal(s.rateLimits, 2);
+  assert.equal(r.sock.logoutCalls, 1, "auto-unlink after the auto-stop");
+});
+
+test("safe mode (default) is unchanged: 15 s gaps, proof says safe-15s and no fallback", async () => {
+  const r = await run(() => "ok", { gifSessionMs: 60_000 });
+  const proof = proofOf(r.sent);
+  assert.equal(proof.mode, "safe-15s");
+  assert.equal(proof.burstFellBack, false);
+  for (let i = 1; i < r.sock.times.length; i++) assert.equal(r.sock.times[i]! - r.sock.times[i - 1]!, 15_000);
+});
+
+test("proof log: every attempt and viewer check is an event with time and result (no phone number)", async () => {
+  let k = 0;
+  const r = await run(() => "ok", { gifSessionMs: 60_000, viewerFetch: async () => Buffer.from("pic-" + ++k) });
+  const proof = proofOf(r.sent);
+  const attempts = proof.events.filter((e: any) => e.kind === "attempt");
+  const viewers = proof.events.filter((e: any) => e.kind === "viewer");
+  assert.ok(attempts.length >= 4 && attempts.every((e: any) => e.result === "accepted" && typeof e.t === "number"));
+  assert.ok(viewers.length >= 4 && viewers.every((e: any) => e.changed === true && typeof e.hash === "string"));
+  assert.doesNotMatch(JSON.stringify(proof), /923001234567/, "the phone number never enters the proof");
+});
+
+test("raw experiment: an animated format WhatsApp stores is kept, rotation stops, the session is success (raw-animated)", async () => {
+  const statePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "raw-exp-")), "state.json");
+  const r = await run(() => "ok", {
+    experimentRaw: true, rawStatePath: statePath,
+    // The stored picture is whatever the raw upload was (the fake socket keeps it).
+    viewerFetch: async (sock: any) => (sock.uploads[0] ? sock.uploads[0].bytes : null),
+  });
+  assert.equal(r.outcome.ok, true);
+  assert.equal(successOf(r.sent).method, "raw-animated");
+  assert.equal(r.socks[0]!.uploads.length, 1, "only the raw upload; the GIF loop does not run over the kept format");
+  const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(st.keptAnimated, "webp-anim-640");
+  assert.equal(st.stopped, true);
+  const raw = proofOf(r.sent).events.find((e: any) => e.kind === "raw-exp");
+  assert.equal(raw.format, "webp-anim-640");
+  assert.equal(raw.storedAnimated, true);
+  assert.equal(raw.viewerChanged, true);
+});
+
+test("raw experiment: two not-acceptable in a row stop the matrix across sessions; the picture loop still runs", async () => {
+  const statePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "raw-exp-")), "state.json");
+  const first = await run((n) => (n === 1 ? "not-acceptable" : "ok"), { experimentRaw: true, rawStatePath: statePath, gifSessionMs: 30_000 });
+  assert.equal(first.outcome.ok, true, "the GIF loop still runs after a raw refusal");
+  let st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(st.badStreak, 1);
+  assert.equal(st.stopped, false);
+  const second = await run((n) => (n === 1 ? "not-acceptable" : "ok"), { experimentRaw: true, rawStatePath: statePath, gifSessionMs: 30_000 });
+  assert.equal(second.outcome.ok, true);
+  st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(st.stopped, true);
+  assert.equal(st.stopReason, "streak-not-acceptable");
+  assert.deepEqual(st.attempted, ["webp-anim-640", "apng-640"]);
+  const third = await run(() => "ok", { experimentRaw: true, rawStatePath: statePath, gifSessionMs: 30_000 });
+  assert.equal(third.outcome.ok, true);
+  assert.equal(third.socks[0]!.uploads[0]!.kind, "jpeg", "no raw attempt once stopped: the first upload is a GIF-loop frame (JPEG)");
+  st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(st.attempted.length, 2, "no new format was tried");
+});

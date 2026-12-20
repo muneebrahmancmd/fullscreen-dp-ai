@@ -177,7 +177,10 @@ router.post("/verify-code", (req: Request, res: Response) => {
 });
 
 router.post("/start", requireActiveAccess, upload.single("image"), async (req: Request, res: Response) => {
-  const { phone, socketId, mode, dpType: dpTypeRaw } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string };
+  const { phone, socketId, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; pacing?: string; experimentRaw?: string };
+  // GIF options. Safe pacing is the default. Burst and the raw experiment are explicit opt-ins.
+  const pacing: "safe" | "burst" = pacingRaw === "burst" ? "burst" : "safe";
+  const experimentRaw = experimentRawRaw === "1" || experimentRawRaw === "true";
   const file = req.file;
   const pairMode: PairMode = mode === "pairing" ? "pairing" : "qr";
   // Picture is the default and keeps the existing flow. "gif" selects the animated pipeline.
@@ -223,7 +226,7 @@ router.post("/start", requireActiveAccess, upload.single("image"), async (req: R
 
   if (!io) return;
 
-  processWhatsApp({ mode: pairMode, dpType, phone: normalizedPhone, filePath: file.path, socketId, io }).catch((err) => {
+  processWhatsApp({ mode: pairMode, dpType, phone: normalizedPhone, filePath: file.path, socketId, io, pacing, experimentRaw: experimentRaw && dpType === "gif" }).catch((err) => {
     logger.error({ err: String(err) }, "[whatsapp] unhandled flow error");
   });
 });
