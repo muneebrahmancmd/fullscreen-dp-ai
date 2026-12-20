@@ -32,7 +32,7 @@ jobs:
         run: pnpm --filter @workspace/api-server run typecheck
       - name: Build API server
         run: pnpm --filter @workspace/api-server run build
-      - name: Smoke test (demo mode: pages + health + /api/me)
+      - name: "Smoke test (demo mode - pages, health, /api/me)"
         run: |
           cd artifacts/api-server
           PORT=18080 DEMO_MODE=true node --enable-source-maps ./dist/index.mjs &
@@ -52,7 +52,7 @@ jobs:
           curl -sf http://127.0.0.1:18080/api/me | grep -q 'demo@fullscreen-dp-ai.local'
           kill $SRV 2>/dev/null || true
           trap - EXIT
-      - name: Smoke test (no Google env: boots + auth gate enforced)
+      - name: "Smoke test (no Google env - boots + auth gate)"
         run: |
           cd artifacts/api-server
           # Deliberately NO GOOGLE_CLIENT_ID/SECRET/APP_URL and NO DEMO_MODE:
