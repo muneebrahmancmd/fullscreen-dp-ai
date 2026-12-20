@@ -53,7 +53,7 @@ io.on("connection", (socket) => {
   // The user can cancel (Try again / Start over) or close the page; either way
   // tear down this socket's WhatsApp browser so nothing leaks or keeps running.
   socket.on("cancel", () => {
-    void cancelWhatsAppFlow(socket.id);
+    void cancelWhatsAppFlow(socket.id, "user-cancel");
   });
   // Stop button during the live GIF loop: ends the session, then the device is unlinked.
   socket.on("gif-stop", () => {
@@ -61,7 +61,7 @@ io.on("connection", (socket) => {
   });
   socket.on("disconnect", () => {
     logger.info({ socketId: socket.id }, "Socket disconnected");
-    void cancelWhatsAppFlow(socket.id);
+    void cancelWhatsAppFlow(socket.id, "browser-disconnect");
   });
 });
 

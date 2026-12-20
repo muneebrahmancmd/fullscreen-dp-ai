@@ -688,7 +688,9 @@
       document.getElementById('gifStopBtn').disabled = false;
       document.getElementById('gifStopBtn').textContent = 'Stop';
       if (typeof p.endsAt === 'number') sessionEndsAt = p.endsAt;
-      const meta = p.state === 'paused'
+      const meta = p.state === 'reconnecting'
+        ? 'Connection dropped and reconnecting: resuming on frame ' + p.frame + ' of ' + p.framesPerLoop + ' (the session countdown keeps running).'
+        : p.state === 'paused'
         ? 'WhatsApp is limiting changes: paused, resumes in ' + Math.ceil((p.resumeInMs || 0) / 1000) + ' s. Frame ' + p.frame + ' of ' + p.framesPerLoop + '.'
         : 'Frame ' + p.frame + ' of ' + p.framesPerLoop + ' (loop ' + p.loop + ') · ' + p.framesAccepted + ' frames set so far';
       document.getElementById('gifSessionMeta').textContent = meta;

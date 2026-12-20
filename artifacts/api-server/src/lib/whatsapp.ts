@@ -10,6 +10,21 @@ import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
 import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, FRAME_CYCLE_SIZE, RATE_LIMIT_BACKOFF_MS, RATE_LIMIT_PAUSE_MS, LOOP_INTERVAL_START_MS, LOOP_INTERVAL_MAX_MS, LOOP_INTERVAL_STEP_MS, LOOP_MAX_CONSECUTIVE_REFUSALS, GIF_SESSION_MS, GIF_SESSION_MAX_MS, GIF_LOOP_FRAMES, GIF_UPLOAD_TIMEOUT_MS, type GifDpResult } from "./gif-dp.js";
 
+/** Live GIF session state, kept across reconnects of the same attempt. */
+interface GifResume {
+  frames: Buffer[]; N: number; sessionMs: number; sessionStart: number; sessionEnd: number; interval: number;
+  idxPos: number; accepted: number; refused: number; rateLimits: number; consecutiveRefusals: number;
+  firstFrameConfirmed: boolean; backoffUsed: boolean; reconnects: number; stopRequested: boolean;
+}
+/** A socket closed mid-GIF-session: the attempt loop opens a new socket and the loop resumes. */
+class TransientClose extends Error {
+  name = "TransientClose";
+}
+/** Limit on GIF-session reconnects (each logged); the attempt loop has its own network limit too. */
+export const GIF_MAX_RECONNECTS = 5;
+const socketGen = new WeakMap<LinkSocket, number>();
+const sockGen = (sock: LinkSocket): string => String(socketGen.get(sock) ?? "?");
+
 /** Live GIF sessions by socket id. The Stop button (socket "gif-stop") ends the loop, then the device is unlinked. */
 const gifSessions = new Map<string, { stop(): void }>();
 export function stopGifSession(socketId: string): void {
@@ -197,7 +212,7 @@ export interface LinkAttemptOptions {
 
 export interface LinkAttempt {
   done: Promise<void>;
-  cancel(): Promise<void>; /* resolves after auto-unlink cleanup */
+  cancel(cause?: string): Promise<void>; /* resolves after auto-unlink cleanup */
 }
 
 type SocketOutcome =
@@ -254,7 +269,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   let settled = false;
   let shown = false; // QR or pairing code visible to the user
-  let activeSock: LinkSocket | null = null; let paired = false; /* companion exists on the phone once pairing is accepted */ let alreadyLoggedOut = false; let terminating = false; let socketClosed = false; /* GIF ladder must stop once the socket is gone */ let unlinkPromise: Promise<boolean> | null = null; const unlinkTimeoutMs = o.unlinkTimeoutMs ?? UNLINK_TIMEOUT_MS;
+  let activeSock: LinkSocket | null = null; let paired = false; /* companion exists on the phone once pairing is accepted */ let alreadyLoggedOut = false; let terminating = false; let stopCause: string | null = null; /* why this attempt ends: browser-disconnect | user-cancel | loggedOut | terminal-close:<code> | failure:<kind> */ const closedSocks = new WeakSet<LinkSocket>(); /* per socket: a close only affects the socket that closed */ const unlinkingSocks = new WeakSet<LinkSocket>(); /* our own logout closes the socket */ let gifResume: GifResume | null = null; /* live GIF session state, kept across reconnects */ let unlinkPromise: Promise<boolean> | null = null; const unlinkTimeoutMs = o.unlinkTimeoutMs ?? UNLINK_TIMEOUT_MS;
   let resolveDone!: () => void;
   let rejectDone!: (e: unknown) => void;
   const done = new Promise<void>((res, rej) => {
@@ -277,7 +292,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     ticker = pairRefresh = null;
   };
 
-  const withTimeout = async <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => { let timer: NodeJS.Timeout | undefined; try { return await Promise.race([p, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + ms + "ms")), ms); })]); } finally { if (timer) clearTimeout(timer); } }; const unlink = (sock: LinkSocket, reason: string): Promise<boolean> => { if (unlinkPromise) return unlinkPromise; unlinkPromise = (async (): Promise<boolean> => { const meId = sock.authState.creds.me?.id ?? sock.user?.id; if (alreadyLoggedOut) { log("auto-unlink already confirmed by 401 loggedOut; cleaning session creds", { reason }); } else if (!paired && !meId) { log("auto-unlink skipped: device was never paired", { reason }); try { sock.end(undefined); } catch { /* ignore */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); return false; } else { log("auto-unlink start: calling sock.logout() to remove companion device from Linked Devices", { reason }); if (sock.query && meId) { try { await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "md" }, content: [{ tag: "remove-companion-device", attrs: { jid: meId, reason: "user_initiated" } }] }); log("auto-unlink: WhatsApp acknowledged remove-companion-device", { reason }); } catch (err) { log("auto-unlink: remove-companion-device not acknowledged; continuing with sock.logout()", { reason, err: String(err).slice(0, 160) }); } } let closeCode: number | undefined; let resolveClose: () => void = () => undefined; const closed = new Promise<void>((resolve) => { resolveClose = resolve; }); try { sock.ev.on("connection.update", (u: ConnectionUpdate) => { if (u.connection === "close") { closeCode = statusCodeOf(u.lastDisconnect?.error); resolveClose(); } }); } catch { /* socket already gone */ } let lastErr: unknown = null; for (let attemptNo = 1; attemptNo <= 2; attemptNo++) { try { await withTimeout(sock.logout("Fullscreen DP AI: auto-unlinking device after profile picture set"), unlinkTimeoutMs, "sock.logout()"); log("sock.logout() resolved; waiting for connection close to confirm unlink", { reason, attempt: attemptNo }); lastErr = null; break; } catch (err) { lastErr = err; log("sock.logout() attempt failed", { reason, attempt: attemptNo, err: String(err).slice(0, 160) }); if (String(err).includes("timed out")) break; if (attemptNo < 2) await sleep(1_000); } } if (!lastErr) { await Promise.race([closed, sleep(Math.min(3_000, unlinkTimeoutMs))]); log(closeCode === 401 ? "auto-unlink confirmed: connection closed 401 loggedOut, companion removed" : "auto-unlink done: WhatsApp acknowledged logout, close code " + String(closeCode ?? "pending"), { reason, closeCode: closeCode ?? null }); } else { log("auto-unlink FAILED after retries; device may need manual removal in Linked Devices", { reason, err: String(lastErr).slice(0, 160) }); } } try { sock.end(undefined); } catch { /* already closed */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); log("session creds cleaned after auto-unlink", { reason }); return true; })(); return unlinkPromise; }; const fail = (error: WaFlowError) => {
+  const withTimeout = async <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => { let timer: NodeJS.Timeout | undefined; try { return await Promise.race([p, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + ms + "ms")), ms); })]); } finally { if (timer) clearTimeout(timer); } }; const unlink = (sock: LinkSocket, reason: string): Promise<boolean> => { if (unlinkPromise) return unlinkPromise; unlinkPromise = (async (): Promise<boolean> => { unlinkingSocks.add(sock); const meId = sock.authState.creds.me?.id ?? sock.user?.id; if (alreadyLoggedOut) { log("auto-unlink already confirmed by 401 loggedOut; cleaning session creds", { reason }); } else if (!paired && !meId) { log("auto-unlink skipped: device was never paired", { reason }); try { sock.end(undefined); } catch { /* ignore */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); return false; } else { log("auto-unlink start: calling sock.logout() to remove companion device from Linked Devices", { reason }); if (sock.query && meId) { try { await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "md" }, content: [{ tag: "remove-companion-device", attrs: { jid: meId, reason: "user_initiated" } }] }); log("auto-unlink: WhatsApp acknowledged remove-companion-device", { reason }); } catch (err) { log("auto-unlink: remove-companion-device not acknowledged; continuing with sock.logout()", { reason, err: String(err).slice(0, 160) }); } } let closeCode: number | undefined; let resolveClose: () => void = () => undefined; const closed = new Promise<void>((resolve) => { resolveClose = resolve; }); try { sock.ev.on("connection.update", (u: ConnectionUpdate) => { if (u.connection === "close") { closeCode = statusCodeOf(u.lastDisconnect?.error); resolveClose(); } }); } catch { /* socket already gone */ } let lastErr: unknown = null; for (let attemptNo = 1; attemptNo <= 2; attemptNo++) { try { await withTimeout(sock.logout("Fullscreen DP AI: auto-unlinking device after profile picture set"), unlinkTimeoutMs, "sock.logout()"); log("sock.logout() resolved; waiting for connection close to confirm unlink", { reason, attempt: attemptNo }); lastErr = null; break; } catch (err) { lastErr = err; log("sock.logout() attempt failed", { reason, attempt: attemptNo, err: String(err).slice(0, 160) }); if (String(err).includes("timed out")) break; if (attemptNo < 2) await sleep(1_000); } } if (!lastErr) { await Promise.race([closed, sleep(Math.min(3_000, unlinkTimeoutMs))]); log(closeCode === 401 ? "auto-unlink confirmed: connection closed 401 loggedOut, companion removed" : "auto-unlink done: WhatsApp acknowledged logout, close code " + String(closeCode ?? "pending"), { reason, closeCode: closeCode ?? null }); } else { log("auto-unlink FAILED after retries; device may need manual removal in Linked Devices", { reason, err: String(lastErr).slice(0, 160) }); } } try { sock.end(undefined); } catch { /* already closed */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); log("session creds cleaned after auto-unlink", { reason }); return true; })(); return unlinkPromise; }; const fail = (error: WaFlowError) => {
     if (settled) return;
     settled = true;
     clearTimers();
@@ -331,6 +346,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       defaultQueryTimeoutMs: 60_000,
     });
     activeSock = sock;
+    socketGen.set(sock, gen);
     log("socket created", { gen, protocol: DEFAULT_CONNECTION_CONFIG.version.join("."), baileys: BAILEYS_PACKAGE_VERSION });
 
     return new Promise<SocketOutcome>((resolve) => {
@@ -365,7 +381,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       });
 
       sock.ev.on("connection.update", (u: ConnectionUpdate) => {
-        if (u.connection === "close") socketClosed = true;
+        if (u.connection === "close") closedSocks.add(sock);
         if (settled) return;
         const code = statusCodeOf(u.lastDisconnect?.error);
         const registered = sock.authState.creds.registered === true;
@@ -420,16 +436,29 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
               end({ kind: "success" });
             },
             (err: unknown) => {
+              if (err instanceof TransientClose) { end({ kind: "retry", reason: "socket closed mid-GIF session; resuming on a new socket" }); return; }
               end({ kind: "fail", error: err instanceof WaFlowError ? err : new WaFlowError("profile_failed", String(err).slice(0, 160)) });
             },
           );
         }
 
         if (u.connection === "close") {
-          if (finishing) return; // our own logout closes the socket; finishLink() already resolves
+          if (unlinkingSocks.has(sock)) return; // our own logout closes the socket; finishLink() already resolves
+          if (finishing && !o.gif) return; // picture path: unchanged
           if (pairRefresh) clearInterval(pairRefresh);
           pairRefresh = null;
-          /* keep activeSock so fail() can auto-unlink on a terminal close */ end(classifyClose(code, registered, u));
+          let next = classifyClose(code, registered, u);
+          if (next.kind === "fail") stopCause = code === 401 ? "loggedOut" : `terminal-close:${code ?? "-"}`;
+          if (next.kind !== "fail" && o.gif && gifResume) {
+            // Mid-GIF-session transient close (515 restartRequired, 428/408/503): this socket only. Count it, cap it.
+            gifResume.reconnects++;
+            if (gifResume.reconnects > GIF_MAX_RECONNECTS) {
+              stopCause = "reconnect-limit";
+              next = { kind: "fail", error: new WaFlowError("disconnected", `WhatsApp closed the connection ${gifResume.reconnects} times during the GIF session`) };
+            }
+          }
+          log("socket closed", { gen, statusCode: code ?? null, action: next.kind, cause: next.kind === "fail" ? stopCause : "transient", gifSession: gifResume !== null, framesAccepted: gifResume?.accepted ?? 0, reconnects: gifResume?.reconnects ?? 0, limit: GIF_MAX_RECONNECTS });
+          /* keep activeSock so fail() can auto-unlink on a terminal close */ end(next);
         }
       });
     });
@@ -437,44 +466,77 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
   /**
-   * GIF mode, live loop (routes refused by WhatsApp live on 2026-12-20: animated GIF, animated WebP
-   * and 1080×1920 frames, all "not-acceptable", so they are skipped and logged here).
+   * GIF mode, live loop. Routes refused live (2026-12-20): animated GIF, animated WebP and 1080×1920 frames
+   * (all "not-acceptable"), so they are skipped.
    *  - Start: frame 1 of N (405×720 JPEG) must be accepted. Rate-overlimit: one 20 s pause, then one retry.
-   *  - Session: the N sampled frames (N ≤ 10, evenly spread over the GIF) are set in order and loop,
-   *    one every `interval` ms (2750 ms to start; +250 ms after each rate limit, max 4000 ms).
-   *    Rate-overlimit: pause 20 s and resume on the same frame. Three refusals in a row end the session.
-   *  - End: 150 s default (600 s max), the Stop button, cancel, or a closed socket. Success is emitted,
-   *    then the device is unlinked. A cancelled or closed session is never reported as success.
-   * Hard limits: 15 s per upload. Once the socket is closed or cancelled, nothing else is sent.
+   *  - Session: N ≤ 10 sampled frames set in order and looped, one every `interval` ms (2750 ms start,
+   *    +250 ms per rate limit, max 4000). Rate-overlimit: pause 20 s and resume on the same frame.
+   *    Three refusals in a row end the session.
+   *  - End: 150 s default (600 s max), the Stop button, or a terminal cause. Success is emitted, then unlink.
+   *  - Reconnect: a close that is not ours (515 restartRequired, 428/408/503 transient) only ends the socket
+   *    that closed. The session state lives in gifResume, the attempt opens a new socket, and the loop
+   *    resumes on the same frame with the same countdown. Max GIF_MAX_RECONNECTS, each one logged.
+   * Causes are logged distinctly: browser-disconnect, user-cancel, stop-button, loggedOut, terminal-close:<code>.
    */
-  const startAt = Date.now();
   const runGifLadder = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
+    const startAt = Date.now();
     const uploadTimeoutMs = o.gifUploadTimeoutMs ?? GIF_UPLOAD_TIMEOUT_MS;
     const backoffMs = o.rateLimitBackoffMs ?? RATE_LIMIT_BACKOFF_MS;
     const pauseMs = o.rateLimitPauseMs ?? RATE_LIMIT_PAUSE_MS;
-    const sessionMs = Math.min(o.gifSessionMs ?? GIF_SESSION_MS, o.gifSessionMaxMs ?? GIF_SESSION_MAX_MS);
     const clock = o.now ?? (() => Date.now());
     const W = FRAME_CYCLE_SIZE.width;
     const H = FRAME_CYCLE_SIZE.height;
-    log("gif dp: routes skipped (refused by WhatsApp live, 2026-12-20)", { gif: "not-acceptable", "animated-webp": "not-acceptable", "frame-1080x1920": "not-acceptable" });
 
     class StopLadder extends Error {
       name = "GifLadderStopped";
     }
-    let stopRequested = false;
-    const stopped = () => settled || terminating || socketClosed;
+    type Exit = "stopped" | "cancelled" | "transient" | "time-limit" | "refused";
+
+    let st = gifResume;
+    if (!st) {
+      const sessionMs = Math.min(o.gifSessionMs ?? GIF_SESSION_MS, o.gifSessionMaxMs ?? GIF_SESSION_MAX_MS);
+      const indices = sampledIndices(gif.keep, GIF_LOOP_FRAMES);
+      const frames = await extractSampledFrames(gif.source, indices, W, H);
+      st = {
+        frames, N: indices.length, sessionMs, sessionStart: 0, sessionEnd: 0,
+        interval: o.loopIntervalMs ?? LOOP_INTERVAL_START_MS,
+        idxPos: 0, accepted: 0, refused: 0, rateLimits: 0, consecutiveRefusals: 0,
+        firstFrameConfirmed: false, backoffUsed: false, reconnects: 0, stopRequested: false,
+      };
+      gifResume = st;
+      log("gif dp: routes skipped (refused by WhatsApp live, 2026-12-20)", { gif: "not-acceptable", "animated-webp": "not-acceptable", "frame-1080x1920": "not-acceptable" });
+      log("gif dp: loop plan", { sampledPages: indices, framesPerLoop: st.N, width: W, height: H, sessionMs, startIntervalMs: st.interval, rateLimitPauseMs: pauseMs });
+    }
+    const S = st;
+    const N = S.N;
+    gifSessions.set(o.socketId, { stop: () => { S.stopRequested = true; log("gif session: Stop button pressed", { source: "stop-button", framesAccepted: S.accepted }); } });
+    const sessionEvent = (state: string, extra: Record<string, unknown> = {}) =>
+      emit("gif-session", { state, endsAt: Date.now() + Math.max(0, S.sessionEnd - clock()), sessionMs: S.sessionMs, framesAccepted: S.accepted, framesPerLoop: N, intervalMs: S.interval, rateLimits: S.rateLimits, refused: S.refused, reconnects: S.reconnects, ...extra });
+    const progressOf = (leftMs: number) => Math.min(95, 70 + Math.round(25 * (1 - leftMs / S.sessionMs)));
     const progress = (percent: number, message: string) => {
-      emit("progress", { percent, message, elapsedMs: clock() - startAt });
-      emit("status", { message, elapsedMs: clock() - startAt });
-      log("gif progress", { percent, message });
+      emit("progress", { percent, message, elapsedMs: Date.now() - startAt });
+      emit("status", { message, elapsedMs: Date.now() - startAt });
+      log("gif progress", { percent, message, gen: sockGen(sock) });
+    };
+    /** Only this socket's own state counts. A close on an older socket never reaches this check. */
+    const stopped = () => settled || stopCause !== null || S.stopRequested || closedSocks.has(sock);
+    const classify = (): Exit => {
+      if (S.stopRequested) return "stopped";
+      if (stopCause !== null) {
+        log("gif session cancelled", { cause: stopCause, framesAccepted: S.accepted });
+        return "cancelled";
+      }
+      if (closedSocks.has(sock)) return "transient";
+      log("gif session cancelled", { cause: "attempt-settled", framesAccepted: S.accepted });
+      return "cancelled";
     };
 
     type Upload = "accepted" | "refused" | "rate-limited" | "timeout" | "error";
-    /** One profile-picture IQ. Refused and rate-limited are final for that attempt (never retried in a loop). */
+    /** One profile-picture IQ on THIS socket. Refused and rate-limited are final for that attempt. */
     const upload = async (image: Buffer, meta: Record<string, unknown>): Promise<{ result: Upload; response: string | null }> => {
       if (!sock.query) throw new Error("socket cannot send the profile IQ");
       for (let i = 1; i <= 3; i++) {
-        if (stopped() || stopRequested) throw new StopLadder();
+        if (stopped()) throw new StopLadder();
         const t0 = Date.now();
         try {
           await withTimeout(
@@ -489,125 +551,123 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
             uploadTimeoutMs,
             "profile upload",
           );
-          log("DP attempt accepted", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result: "accepted" });
+          log("DP attempt accepted", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result: "accepted", gen: sockGen(sock) });
           return { result: "accepted", response: null };
         } catch (err) {
           const msg = String(err instanceof Error ? err.message : err).slice(0, 160);
           const result: Upload = /not-acceptable/.test(msg) ? "refused" : /rate-overlimit|overlimit/i.test(msg) ? "rate-limited" : /timed out/.test(msg) ? "timeout" : "error";
-          log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result, whatsappResponse: msg });
+          log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result, whatsappResponse: msg, gen: sockGen(sock) });
           if (result !== "error") return { result, response: msg };
-          if (/Connection Closed|closed/i.test(msg)) throw new StopLadder();
+          if (/Connection Closed|closed/i.test(msg) || closedSocks.has(sock)) throw new StopLadder();
           if (i < 3) await sleep(1200 * i);
         }
       }
       return { result: "error", response: null };
     };
 
-    /** Wait in 1 s steps so Stop, cancel and the session end are noticed quickly. */
-    const waitFor = async (ms: number, sessionEnd: number) => {
+    /** Wait in 1 s steps so Stop, cancel and a closed socket are noticed quickly. */
+    const waitFor = async (ms: number) => {
       for (let left = ms; left > 0; left -= 1000) {
-        if (stopRequested || stopped() || clock() >= sessionEnd) return;
-        await sleep(Math.min(1000, left, Math.max(1, sessionEnd - clock())));
+        if (stopped() || clock() >= S.sessionEnd && S.firstFrameConfirmed) return;
+        const capMs = S.firstFrameConfirmed ? Math.max(1, S.sessionEnd - clock()) : Number.POSITIVE_INFINITY; // before frame 1 there is no session end yet
+        await sleep(Math.min(1000, left, capMs));
       }
     };
 
-    // Sample the frames once. N ≤ 10, evenly spread over the GIF, 405×720.
-    const indices = sampledIndices(gif.keep, GIF_LOOP_FRAMES);
-    const N = indices.length;
-    const frames = await extractSampledFrames(gif.source, indices, W, H);
-    log("gif dp: loop plan", { sampledPages: indices, framesPerLoop: N, width: W, height: H, sessionMs, startIntervalMs: o.loopIntervalMs ?? LOOP_INTERVAL_START_MS, rateLimitPauseMs: pauseMs });
-
-    // Phase A: the first frame must be accepted before the session can start.
-    progress(65, `Starting the animation: sending frame 1 of ${N} (${W}×${H})…`);
-    let first = await upload(frames[0]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: 1, of: N, loop: 1 });
-    if (first.result === "rate-limited") {
-      progress(68, `WhatsApp is rate-limiting profile changes: pausing ${Math.round(backoffMs / 1000)} s, then trying again…`);
-      log("rate-overlimit before the first frame: one backoff", { pauseMs: backoffMs });
-      await waitFor(backoffMs, Number.POSITIVE_INFINITY);
-      if (stopped()) throw new StopLadder();
-      first = await upload(frames[0]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: 1, of: N, loop: 1, retry: true });
-    }
-    if (first.result !== "accepted") {
-      log("DP failed: first frame not accepted", { result: first.result, whatsappResponse: first.response });
-      await unlink(sock, "gif_failed");
-      throw new WaFlowError(
-        "profile_failed",
-        first.result === "rate-limited"
-          ? "WhatsApp is limiting profile-picture changes right now. Wait a few minutes, then try again"
-          : "WhatsApp did not accept the first frame of your GIF. Try again, or use a smaller GIF",
-      );
-    }
-    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", frame: 1, of: N });
-
-    // Phase B: the live loop.
-    const sessionStart = clock();
-    const sessionEnd = sessionStart + sessionMs;
-    let interval = o.loopIntervalMs ?? LOOP_INTERVAL_START_MS;
-    let accepted = 1;
-    let refused = 0;
-    let rateLimits = 0;
-    let consecutiveRefusals = 0;
-    let idxPos = 1; // next position in the loop (frame 1 is already set)
-    let reason: "time-limit" | "stopped" | "cancelled" | "disconnected" | "refused" = "time-limit";
-    const sessionEvent = (state: string, extra: Record<string, unknown> = {}) =>
-      emit("gif-session", { state, endsAt: Date.now() + Math.max(0, sessionEnd - clock()), sessionMs, framesAccepted: accepted, framesPerLoop: N, intervalMs: interval, rateLimits, refused, ...extra });
-
-    gifSessions.set(o.socketId, { stop: () => { stopRequested = true; } });
-    sessionEvent("live", { frame: 1, loop: 1 });
-    log("gif session live", { sessionMs, framesPerLoop: N, intervalMs: interval });
-
+    let exit: Exit = "time-limit";
     try {
-      for (;;) {
-        await waitFor(interval, sessionEnd);
-        if (stopRequested) { reason = "stopped"; break; }
-        if (stopped()) { reason = settled || terminating ? "cancelled" : "disconnected"; break; }
-        if (clock() >= sessionEnd) { reason = "time-limit"; break; }
+      if (S.reconnects > 0 && S.firstFrameConfirmed) {
+        const leftMs = Math.max(0, S.sessionEnd - clock());
+        progress(progressOf(leftMs), `Reconnected: resuming the animation on frame ${(S.idxPos % N) + 1} of ${N}`);
+      }
 
-        const pos = idxPos % N;
-        const loop = Math.floor(idxPos / N) + 1;
-        const leftMs = Math.max(0, sessionEnd - clock());
-        progress(Math.min(95, 70 + Math.round(25 * (1 - leftMs / sessionMs))), `Animating live: frame ${pos + 1} of ${N} (loop ${loop}) · ${Math.ceil(leftMs / 1000)} s left`);
+      // Phase A: frame 1 must be accepted before the session starts (kept across reconnects).
+      if (!S.firstFrameConfirmed) {
+        progress(S.reconnects > 0 ? 70 : 65, `Starting the animation: sending frame 1 of ${N} (${W}×${H})…`);
+        let first = await upload(S.frames[0]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: 1, of: N, loop: 1 });
+        if (first.result === "rate-limited" && !S.backoffUsed) {
+          S.backoffUsed = true;
+          progress(68, `WhatsApp is rate-limiting profile changes: pausing ${Math.round(backoffMs / 1000)} s, then trying again…`);
+          log("rate-overlimit before the first frame: one backoff", { pauseMs: backoffMs });
+          await waitFor(backoffMs);
+          if (stopped()) throw new StopLadder();
+          first = await upload(S.frames[0]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: 1, of: N, loop: 1, retry: true });
+        }
+        if (S.stopRequested) throw new WaFlowError("cancelled", "stopped before the first frame");
+        if (first.result !== "accepted") {
+          log("DP failed: first frame not accepted", { result: first.result, whatsappResponse: first.response });
+          await unlink(sock, "gif_failed");
+          throw new WaFlowError(
+            "profile_failed",
+            first.result === "rate-limited"
+              ? "WhatsApp is limiting profile-picture changes right now. Wait a few minutes, then try again"
+              : "WhatsApp did not accept the first frame of your GIF. Try again, or use a smaller GIF",
+          );
+        }
+        S.firstFrameConfirmed = true;
+        S.accepted = 1;
+        S.idxPos = 1;
+        S.sessionStart = clock();
+        S.sessionEnd = S.sessionStart + S.sessionMs;
+        log("gif session live", { sessionMs: S.sessionMs, framesPerLoop: N, intervalMs: S.interval, gen: sockGen(sock) });
+        sessionEvent("live", { frame: 1, loop: 1 });
+      }
+
+      // Phase B: the loop, one frame per interval, until the time limit, Stop, a refusal run or a close.
+      for (;;) {
+        await waitFor(S.interval);
+        if (S.stopRequested) { exit = "stopped"; break; }
+        if (stopped()) { exit = classify(); break; }
+        if (clock() >= S.sessionEnd) { exit = "time-limit"; break; }
+
+        const pos = S.idxPos % N;
+        const loop = Math.floor(S.idxPos / N) + 1;
+        const leftMs = Math.max(0, S.sessionEnd - clock());
+        progress(progressOf(leftMs), `Animating live: frame ${pos + 1} of ${N} (loop ${loop}) · ${Math.ceil(leftMs / 1000)} s left`);
         sessionEvent("live", { frame: pos + 1, loop });
 
-        const r = await upload(frames[pos]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: pos + 1, of: N, loop });
+        const r = await upload(S.frames[pos]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: pos + 1, of: N, loop });
         if (r.result === "accepted") {
-          accepted++;
-          consecutiveRefusals = 0;
-          idxPos++;
+          S.accepted++;
+          S.consecutiveRefusals = 0;
+          S.idxPos++;
         } else if (r.result === "rate-limited") {
-          rateLimits++;
-          interval = Math.min(LOOP_INTERVAL_MAX_MS, interval + LOOP_INTERVAL_STEP_MS);
-          log("rate-overlimit: pausing the loop, then resuming on the same frame", { pauseMs, intervalMs: interval, frame: pos + 1, loop, ts: new Date().toISOString() });
+          S.rateLimits++;
+          S.interval = Math.min(LOOP_INTERVAL_MAX_MS, S.interval + LOOP_INTERVAL_STEP_MS);
+          log("rate-overlimit: pausing the loop, then resuming on the same frame", { pauseMs, intervalMs: S.interval, frame: pos + 1, loop, ts: new Date().toISOString() });
           for (let left = pauseMs; left > 0; left -= 1000) {
-            if (stopRequested || stopped() || clock() >= sessionEnd) break;
+            if (stopped() || clock() >= S.sessionEnd) break;
             sessionEvent("paused", { frame: pos + 1, loop, resumeInMs: left });
             await sleep(Math.min(1000, left));
           }
         } else {
-          refused++;
-          consecutiveRefusals++;
-          idxPos++;
-          if (consecutiveRefusals >= LOOP_MAX_CONSECUTIVE_REFUSALS) { reason = "refused"; break; }
+          S.refused++;
+          S.consecutiveRefusals++;
+          S.idxPos++;
+          if (S.consecutiveRefusals >= LOOP_MAX_CONSECUTIVE_REFUSALS) { exit = "refused"; break; }
         }
       }
     } catch (err) {
       if (!(err instanceof StopLadder)) throw err;
-      reason = settled || terminating ? "cancelled" : "disconnected";
-    } finally {
-      gifSessions.delete(o.socketId);
+      exit = classify();
     }
 
-    const sessionSeconds = Math.round((clock() - sessionStart) / 1000);
-    const loops = Math.floor(idxPos / N);
-    log("gif session ended", { reason, framesAccepted: accepted, framesRefused: refused, rateLimits, loops, sessionSeconds, ts: new Date().toISOString() });
+    if (exit === "transient") {
+      // The close handler already counted this reconnect and ended the socket; the attempt opens a new one.
+      const frame = (S.idxPos % N) + 1;
+      const loop = Math.floor(S.idxPos / N) + 1;
+      log("gif session: resuming on a new socket, same frame", { reconnect: S.reconnects, limit: GIF_MAX_RECONNECTS, frame, loop, framesAccepted: S.accepted, gen: sockGen(sock), ts: new Date().toISOString() });
+      sessionEvent("reconnecting", { frame, loop, reconnect: S.reconnects });
+      throw new TransientClose();
+    }
 
-    if (reason === "cancelled") {
-      log("gif session cancelled: the cancel path unlinks the device; no success is reported");
-      return;
-    }
-    if (reason === "disconnected") {
-      throw new WaFlowError("disconnected", "connection closed during the GIF session");
-    }
+    gifSessions.delete(o.socketId);
+    const sessionSeconds = Math.round((clock() - S.sessionStart) / 1000);
+    const loops = Math.floor(S.idxPos / N);
+    log("gif session ended", { reason: exit, framesAccepted: S.accepted, framesRefused: S.refused, rateLimits: S.rateLimits, reconnects: S.reconnects, loops, sessionSeconds, ts: new Date().toISOString() });
+
+    if (exit === "cancelled") return; // the cancel path unlinks; no success is reported
+    if (!S.firstFrameConfirmed) throw new WaFlowError("cancelled", "stopped before the first frame");
 
     // Success: show the result first, then unlink.
     progress(90, "Session ended: checking the picture and unlinking this device…");
@@ -616,50 +676,42 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     log("gif dp: stored picture check", { animated: stored.animated, format: stored.format, frames: stored.frames });
     emit("step", { index: 4, status: "done" });
     emit("step", { index: 5, status: "done" });
-    progress(100, `Done: ${accepted} frames set live. Unlinking this device.`);
+    progress(100, `Done: ${S.accepted} frames set live. Unlinking this device.`);
     emit("success", {
       dpType: "gif",
       method: "gif-loop",
       methodLabel: `live frame loop (${N} frames, looping while the session is open)`,
       animatedLive: true,
-      reason,
-      framesAccepted: accepted,
-      framesRefused: refused,
-      rateLimits,
+      reason: exit === "stopped" ? "stopped" : exit,
+      framesAccepted: S.accepted,
+      framesRefused: S.refused,
+      rateLimits: S.rateLimits,
+      reconnects: S.reconnects,
       framesPerLoop: N,
       loops,
       sessionSeconds,
-      partial: reason === "refused",
+      partial: exit === "refused",
       static: false,
       animated: stored.animated,
       storedFormat: stored.format,
-      frames: accepted,
+      frames: S.accepted,
     });
-    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", framesAccepted: accepted, reason, sessionSeconds });
+    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", framesAccepted: S.accepted, reason: exit, sessionSeconds, reconnects: S.reconnects });
 
-    const why = reason === "stopped" ? "you stopped the animation" : reason === "refused" ? "WhatsApp refused frames repeatedly" : "the 2 1/2 minute session ended";
+    const why = exit === "stopped" ? "you stopped the animation" : exit === "refused" ? "WhatsApp refused frames repeatedly" : "the 2 1/2 minute session ended";
     try {
       await withTimeout(sock.sendMessage(jid, {
-        text: `✅ *Fullscreen DP AI*\n\nYour profile picture animated live for ${sessionSeconds} s (${accepted} frames set, ${why}).\n\nWhatsApp keeps the last frame as your picture now. This device is now unlinked automatically. No manual removal needed.`,
+        text: `✅ *Fullscreen DP AI*\n\nYour profile picture animated live for ${sessionSeconds} s (${S.accepted} frames set, ${why}).\n\nWhatsApp keeps the last frame as your picture now. This device is now unlinked automatically. No manual removal needed.`,
       }), CONFIRM_MESSAGE_TIMEOUT_MS, "sendMessage");
     } catch {
       /* confirmation is a bonus */
     }
-    await unlink(sock, `dp_session_end_${reason}`);
-    if (terminating) return;
+    await unlink(sock, `dp_session_end_${exit}`);
   };
 
-  /** GIF branch entry: a cancel or closed socket ends the ladder with a clean error (no fallback, no raw text). */
+  /** GIF branch entry. A TransientClose propagates so the attempt loop reconnects and resumes. */
   const finishGifLink = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
-    try {
-      await runGifLadder(sock, jid, gif);
-    } catch (err) {
-      if (err instanceof Error && err.name === "GifLadderStopped") {
-        log("gif ladder stopped: cancelled or socket closed; no further uploads and no fallback");
-        throw new WaFlowError("disconnected", "connection closed before the GIF picture was confirmed");
-      }
-      throw err;
-    }
+    await runGifLadder(sock, jid, gif);
   };
 
   const finishLink = async (sock: LinkSocket): Promise<void> => { paired = true; clearTimers(); log("DP flow finishing: approval/start timers cleared so a timeout cannot interrupt auto-unlink");
@@ -768,7 +820,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   return {
     done,
-    async cancel() { if (settled) return; settled = true; terminating = true; clearTimers(); log("attempt cancelled; auto-unlinking device before settling"); const sockToUnlink = activeSock; if (sockToUnlink) await unlink(sockToUnlink, "cancelled"); rejectDone(new WaFlowError("cancelled", "cancelled"));
+    async cancel(cause = "user-cancel") { if (settled) return; if (stopCause === null) stopCause = cause; settled = true; terminating = true; clearTimers(); log("attempt cancelled; auto-unlinking device before settling", { cause: stopCause }); const sockToUnlink = activeSock; if (sockToUnlink) await unlink(sockToUnlink, "cancelled"); rejectDone(new WaFlowError("cancelled", "cancelled"));
     },
   };
 }
@@ -824,12 +876,12 @@ interface ActiveFlow {
 const flows = new Map<string, ActiveFlow>();
 
 /** Stop and clean up whatever flow this socket owns. Safe to call repeatedly. */
-export async function cancelWhatsAppFlow(socketId: string): Promise<void> {
+export async function cancelWhatsAppFlow(socketId: string, cause: string = "browser-cancel"): Promise<void> {
   const flow = flows.get(socketId);
   if (!flow) return;
   flow.cancelled = true;
   flows.delete(socketId);
-  await flow.attempt?.cancel(); /* wait for auto-unlink before deleting session creds */
+  await flow.attempt?.cancel(cause); /* wait for auto-unlink before deleting session creds */
   fs.rmSync(flow.authDir, { recursive: true, force: true });
   logger.info({ socketId }, "[whatsapp] flow cancelled");
 }

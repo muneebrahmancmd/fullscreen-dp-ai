@@ -65,13 +65,17 @@ let currentAttempt: { cancel(): Promise<void>; done: Promise<unknown> } | undefi
 let vt = 0;
 const vnow = () => vt;
 
-async function run(respond: (n: number, s: RouteSock) => Resp, extra: Record<string, unknown> = {}) {
+type OnSocket = (s: RouteSock, index: number) => Promise<void> | void;
+const CLOSE = (code: number) => ({ connection: "close", lastDisconnect: { error: { output: { statusCode: code } } } });
+
+/** Every socket WhatsApp "creates" (gen1, gen2, …). Default: each new socket opens. onSocket scripts it. */
+async function run(respond: (n: number, s: RouteSock) => Resp, extra: Record<string, unknown> = {}, onSocket?: OnSocket) {
   vt = 0;
   const gif = await processGifDp(fx("anim-6s.gif"));
   const sent: { event: string; payload: any }[] = [];
   const io = { to: () => ({ emit: (event: string, payload?: unknown) => sent.push({ event, payload }) }) };
   const sleeps: number[] = [];
-  let sock: RouteSock | undefined;
+  const socks: RouteSock[] = [];
   currentAttempt = startLinkAttempt({
     socketId: "sock-ROUTE",
     mode: "qr",
@@ -80,8 +84,9 @@ async function run(respond: (n: number, s: RouteSock) => Resp, extra: Record<str
     authDir: fs.mkdtempSync(path.join(os.tmpdir(), "gif-route-")),
     io,
     makeSocket: () => {
-      sock = new RouteSock(respond, vnow);
-      return sock as unknown as LinkSocket;
+      const s = new RouteSock(respond, vnow);
+      socks.push(s);
+      return s as unknown as LinkSocket;
     },
     loadAuth: async () => ({ state: {}, saveCreds: async () => {} }),
     startBudgetMs: 5000,
@@ -96,13 +101,25 @@ async function run(respond: (n: number, s: RouteSock) => Resp, extra: Record<str
     gifUploadTimeoutMs: 50,
     ...extra,
   } as any);
-  while (!sock) await tick();
-  sock.emit("connection.update", { connection: "open" });
+  let finished = false;
+  const pump = (async () => {
+    let i = 0;
+    while (!finished) {
+      if (i < socks.length) {
+        const idx = i++;
+        await tick();
+        if (onSocket) await onSocket(socks[idx]!, idx);
+        else socks[idx]!.emit("connection.update", { connection: "open" });
+      } else await tick();
+    }
+  })();
   const outcome = await currentAttempt.done.then(
     () => ({ ok: true as const }),
     (err: unknown) => ({ ok: false as const, err }),
   );
-  return { sock: sock!, sent, sleeps, outcome, gif };
+  finished = true;
+  await pump;
+  return { sock: socks[socks.length - 1]!, socks, sent, sleeps, outcome, gif };
 }
 
 const events = (sent: { event: string; payload: any }[], name: string) => sent.filter((e) => e.event === name).map((e) => e.payload);
@@ -279,18 +296,114 @@ test("cancel during the loop: nothing more is sent, no success", async () => {
   assert.equal(events(sent, "success").length, 0);
 });
 
-test("socket closes during the loop: stop at once, no retry on the closed socket, no success", async () => {
-  const { sock, sent, outcome } = await run((n, s) => {
-    if (n === 4) {
-      s.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 428 } } } });
+/** Assertions shared by the 515 regression tests: the loop must run on gen2, not stop before frame 1. */
+async function assertRecoveredLoop(r: Awaited<ReturnType<typeof run>>) {
+  assert.equal(r.outcome.ok, true, "no failure: " + (r.outcome.ok ? "" : String((r.outcome as { err: unknown }).err)));
+  assert.equal(r.socks.length, 2, "gen1 closed with 515, gen2 opened");
+  const gen2 = r.socks[1]!;
+  assert.equal(events(r.sent, "error").length, 0, "no error event");
+  const want = await expectedColours(10);
+  assert.equal(await colourOf(gen2.uploads[0]!.bytes), want[0], "gen2 frame 1 accepted and set first");
+  assert.ok(gen2.uploads.length >= 3, "loop continues on gen2: " + gen2.uploads.length + " uploads");
+  const pct = events(r.sent, "progress").map((p) => p.percent as number);
+  assert.equal(pct[0], 65, "starts at 65 for frame 1");
+  assert.ok(pct.some((p) => p > 65), "progress moves past 65 after frame 1: " + pct.join(","));
+  const s = successOf(r.sent);
+  assert.equal(s.reason, "time-limit");
+  assert.ok(s.framesAccepted > 1);
+  assert.equal(gen2.logoutCalls, 1, "auto-unlink on gen2 after the session");
+  assert.equal(r.socks[0]!.logoutCalls, 0, "gen1 was not unlinked by the 515");
+}
+
+test("REGRESSION (QR scan): 515 after the scan, gen2 opens, loop frame 1 accepted, progress past 65, loop continues", async () => {
+  const r = await run(() => "ok", { mode: "qr", gifSessionMs: 20_000 }, (s, idx) => {
+    if (idx === 0) {
+      s.emit("connection.update", { qr: "test-qr-payload" });
+      s.emit("connection.update", { isNewLogin: true });
+      s.emit("connection.update", CLOSE(515));
+    } else {
+      s.emit("connection.update", { connection: "open" });
+    }
+  });
+  await assertRecoveredLoop(r);
+});
+
+test("REGRESSION (pairing code accepted): authenticated -> 515 -> gen2 open -> loop frame 1 accepted, progress past 65", async () => {
+  const r = await run(() => "ok", { mode: "pairing", phone: "923001234567", gifSessionMs: 20_000 }, (s, idx) => {
+    if (idx === 0) {
+      s.emit("connection.update", { qr: "test-pair-payload" });
+      s.emit("connection.update", { isNewLogin: true });
+      s.emit("connection.update", CLOSE(515));
+    } else {
+      s.emit("connection.update", { connection: "open" });
+    }
+  });
+  await assertRecoveredLoop(r);
+});
+
+test("transient close mid-loop (428): only that socket ends; gen2 resumes on the SAME frame; countdown and progress continue", async () => {
+  let closedOnce = false;
+  const r = await run((n, s) => {
+    if (!closedOnce && n === 4) {
+      closedOnce = true;
+      s.emit("connection.update", CLOSE(428));
       return "closed";
     }
     return "ok";
+  }, { gifSessionMs: 40_000 });
+  assert.equal(r.outcome.ok, true);
+  assert.equal(r.socks.length, 2);
+  const gen1 = r.socks[0]!;
+  const gen2 = r.socks[1]!;
+  assert.equal(gen1.uploads.length, 4, "gen1 sent frames 1–3, then the 4th closed");
+  assert.deepEqual(gen2.uploads[0]!.bytes, gen1.uploads[3]!.bytes, "gen2 retries the same frame (4th) first");
+  const sess = events(r.sent, "gif-session");
+  const rec = sess.find((x) => x.state === "reconnecting");
+  assert.ok(rec, "reconnecting state emitted (countdown stays on the page)");
+  assert.equal(rec.reconnect, 1);
+  const pctAfter = events(r.sent, "progress").map((p) => p.percent as number);
+  assert.ok(pctAfter.filter((p) => p >= 70).length > 3, "progress keeps moving after the reconnect");
+  assert.equal(successOf(r.sent).reconnects, 1);
+  assert.equal(gen2.logoutCalls, 1);
+  assert.equal(events(r.sent, "error").length, 0);
+});
+
+test("reconnects are capped: a socket that closes on every frame ends the session with disconnected (no retry storm)", async () => {
+  const r = await run((_n, s) => {
+    s.emit("connection.update", CLOSE(428));
+    return "closed";
   }, { gifSessionMs: 150_000 });
-  assert.equal(outcome.ok, false);
-  assert.equal(sock.uploads.length, 4, "no retry after the socket closed");
-  assert.equal(events(sent, "success").length, 0);
-  assert.equal((outcome as { err: { kind?: string } }).err.kind, "disconnected");
+  assert.equal(r.outcome.ok, false);
+  assert.equal((r.outcome as { err: { kind?: string } }).err.kind, "disconnected");
+  assert.equal(r.socks.length, 6, "1 socket + GIF_MAX_RECONNECTS (5) reconnects, then stop");
+  assert.equal(events(r.sent, "success").length, 0);
+});
+
+test("Stop during the live session unlinks once; a closed socket never reports success", async () => {
+  const { stopGifSession } = await import("../src/lib/whatsapp.js");
+  let closedOnce = false;
+  const r = await run((n, s) => {
+    if (!closedOnce && n === 3) {
+      closedOnce = true;
+      s.emit("connection.update", CLOSE(428));
+      return "closed";
+    }
+    if (n === 6) stopGifSession("sock-ROUTE");
+    return "ok";
+  }, { gifSessionMs: 150_000 });
+  assert.equal(r.outcome.ok, true);
+  assert.equal(successOf(r.sent).reason, "stopped");
+  assert.equal(r.socks[r.socks.length - 1]!.logoutCalls, 1);
+});
+
+test("cancel (browser disconnect) mid-loop: no success, no reconnect", async () => {
+  const r = await run((n) => {
+    if (n === 3) void currentAttempt!.cancel("browser-disconnect");
+    return "ok";
+  }, { gifSessionMs: 150_000 });
+  assert.equal(r.outcome.ok, false);
+  assert.equal(r.socks.length, 1, "no new socket after a browser disconnect");
+  assert.equal(events(r.sent, "success").length, 0);
 });
 
 test("progress and countdown update on every frame; never stuck at 65 after the loop starts", async () => {
