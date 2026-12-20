@@ -50,13 +50,13 @@ git clone https://github.com/muneebrahmancmd/fullscreen-dp-ai.git
 cd fullscreen-dp-ai
 cp .env.example .env        # fill in your values
 corepack enable && corepack prepare pnpm@10.15.0 --activate
-PUPPETEER_SKIP_DOWNLOAD=true pnpm install --frozen-lockfile
+pnpm install --frozen-lockfile
 pnpm --filter @workspace/api-server run build
 cd artifacts/api-server && PORT=8080 node ./dist/index.mjs
 # → http://localhost:8080
 ```
 
-> WhatsApp automation needs Chromium: on Debian/Ubuntu `apt install chromium`. In Docker it's included.
+> WhatsApp linking runs over the WhatsApp Multi-Device protocol (Baileys). No browser or Chromium is needed.
 
 ## 🏗️ Architecture
 
@@ -69,11 +69,11 @@ Browser ──HTTPS──▶ Express (artifacts/api-server)
                      ├─ Socket.io          /api/socket.io  (progress + pairing code)
                      ├─ Google OAuth       /api/auth/google  (Passport)
                      ├─ lowdb (JSON)       users + access flags  (DATA_DIR)
-                     └─ WhatsApp agent     whatsapp-web.js + Puppeteer + Sharp
+                     └─ WhatsApp agent     Baileys (WhatsApp WebSocket protocol) + Sharp
                           pairing code → setProfilePicture(fullscreen) → auto-logout
 ```
 
-Why one container and not serverless? The WhatsApp agent needs a persistent Chromium process and a live WebSocket session — Vercel/Netlify/Cloudflare functions can't run it. Full reasoning + free-tier comparison: **[docs/DEPLOY.md](docs/DEPLOY.md)**.
+Why one container and not serverless? The WhatsApp agent needs a persistent live WebSocket session — Vercel/Netlify/Cloudflare functions can't run it. Full reasoning + free-tier comparison: **[docs/DEPLOY.md](docs/DEPLOY.md)**.
 
 ## 🔧 Configuration
 
@@ -99,7 +99,7 @@ Why one container and not serverless? The WhatsApp agent needs a persistent Chro
 ## ❓ FAQ
 
 **Is this a modded/fake WhatsApp?**
-No. It uses the official WhatsApp Web protocol (`whatsapp-web.js`) with a pairing code — the same Linked Devices flow WhatsApp itself offers. It logs itself out right after setting your DP.
+No. It uses the WhatsApp Multi-Device protocol via Baileys (an unofficial, open-source client library) with a QR code or pairing code — the same Linked Devices flow WhatsApp itself offers. It logs itself out right after setting your DP.
 
 **Is it free?**
 Yes — MIT-licensed code, and the included deployment runs on a $0 free tier. No premium plan, no ads.

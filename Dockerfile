@@ -1,17 +1,12 @@
 FROM node:24-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium \
     ca-certificates \
-    fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
-ENV PUPPETEER_SKIP_DOWNLOAD=true \
-    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
-    NODE_ENV=production \
+ENV NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=384 \
     PORT=8080 \
-    CHROMIUM_PATH=/usr/bin/chromium \
     CI=true
 
 RUN corepack enable && corepack prepare pnpm@10.15.0 --activate

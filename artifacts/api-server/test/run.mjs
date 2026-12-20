@@ -21,9 +21,9 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
-  // Same externals idea as build.mjs: bundle JS deps (CJS interop for
-  // whatsapp-web.js), keep native/browser binaries external.
-  external: ["sharp", "puppeteer", "puppeteer-core", "@img/*", "@aws-sdk/*", "@smithy/*"],
+  // Same externals idea as build.mjs: bundle JS deps, keep native binaries and
+  // Baileys' optional (dynamically imported) storage backends external.
+  external: ["sharp", "@img/*", "@aws-sdk/*", "@smithy/*", "better-sqlite3", "sqlite3", "@whiskeysockets/baileys", "baileys-core"],
   banner: { js: 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);' },
   logLevel: "warning",
   // Same pino handling as build.mjs (no worker-thread transport inside the bundle).

@@ -10,9 +10,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      PUPPETEER_SKIP_DOWNLOAD: "true"
-      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
     steps:
       # v7/v6 actions run on Node 24 (matches Dockerfile node:24) — no
       # Node 20 deprecation warnings.

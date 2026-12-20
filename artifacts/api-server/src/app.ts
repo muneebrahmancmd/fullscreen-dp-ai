@@ -23,7 +23,7 @@ const __dirname = path.dirname(__filename);
 initDb();
 setupPassport();
 
-// whatsapp-web.js internally rejects promises with raw strings (e.g. "auth timeout")
+// WhatsApp flow errors may arrive as raw strings; normalise them before logging
 // that are not catchable via try/catch in our code. Without this handler Node crashes.
 process.on("unhandledRejection", (reason) => {
   logger.warn({ reason }, "Unhandled promise rejection (caught globally — server kept alive)");

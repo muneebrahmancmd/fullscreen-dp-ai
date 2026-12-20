@@ -42,6 +42,9 @@ async function buildAll() {
     // - uses native modules and loads them dynamically (e.g. sharp)
     // - use path traversal to read files (e.g. @google-cloud/secret-manager loads sibling .proto files)
     external: [
+      // Baileys loads a WASM asset (baileys-core/dist/wasm) relative to its package: keep it in node_modules.
+      "@whiskeysockets/baileys",
+      "baileys-core",
       "*.node",
       "sharp",
       "better-sqlite3",
@@ -111,8 +114,6 @@ async function buildAll() {
       "zeromq",
       "zeromq-prebuilt",
       "playwright",
-      "puppeteer",
-      "puppeteer-core",
       "electron",
     ],
     sourcemap: "linked",

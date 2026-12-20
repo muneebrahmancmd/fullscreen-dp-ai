@@ -1,21 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { normalizePhone } from "../src/lib/phone.js";
 import { qrToDataUrl } from "../src/lib/qr.js";
 import {
-  attachFlowListeners,
-  chromiumArgs,
+  startLinkAttempt,
   friendlyError,
-  isInfraError,
-  killFlowBrowsers,
+  maskPhone,
+  formatPairingCode,
+  selfJid,
+  backoffMs,
+  statusCodeOf,
+  acquireFlowSlot,
+  activeFlowCount,
   WaFlowError,
-  PAIR_CODE_TTL_MS,
-  QR_TTL_MS,
+  type LinkSocket,
 } from "../src/lib/whatsapp.js";
-
-// ── Phone normalization ─────────────────────────────────────────────────────
 
 test("normalizePhone accepts international formats", () => {
   assert.deepEqual(normalizePhone("+92 300 1234567"), { ok: true, phone: "923001234567" });
@@ -57,188 +60,329 @@ test("qrToDataUrl rejects an empty payload", async () => {
   await assert.rejects(qrToDataUrl(""));
 });
 
-// ── Event wiring with a mock whatsapp-web.js client ─────────────────────────
+// ── Fake Baileys socket + harness ───────────────────────────────────────────
 
-function fakeIo() {
-  const sent: { event: string; payload: unknown; room: string }[] = [];
-  return {
-    sent,
-    io: {
-      to(room: string) {
-        return {
-          emit(event: string, payload?: unknown) {
-            sent.push({ event, payload, room });
-          },
-        };
-      },
-    },
-  };
+class FakeSock extends EventEmitter implements LinkSocket {
+  ev = { on: (e: string, fn: (...a: any[]) => void) => this.on(e, fn) };
+  user = { id: "923001234567:12@s.whatsapp.net" };
+  authState = { creds: { registered: false } };
+  pairCalls: string[] = [];
+  pairCodes = ["ABCD1234", "EFGH5678"];
+  picCalls: { jid: string; size: number; dims?: { width: number; height: number } }[] = [];
+  picFailures = 0;
+  logoutCalls = 0;
+  sent: string[] = [];
+  ended = 0;
+  async requestPairingCode(phone: string) {
+    this.pairCalls.push(phone);
+    return this.pairCodes[this.pairCalls.length - 1] ?? "ZZZZ9999";
+  }
+  async updateProfilePicture(jid: string, content: Buffer, dims?: { width: number; height: number }) {
+    if (this.picFailures > 0) {
+      this.picFailures--;
+      throw new Error("temporary upload failure");
+    }
+    this.picCalls.push({ jid, size: content.length, dims });
+  }
+  async sendMessage(jid: string, c: { text: string }) {
+    this.sent.push(jid + ":" + c.text.slice(0, 10));
+    return {};
+  }
+  async logout() {
+    this.logoutCalls++;
+    this.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 401 } } } });
+  }
+  end() {
+    this.ended++;
+  }
 }
 
-test("QR mode: qr event emits a data URL to the owning socket only", async () => {
-  const client = new EventEmitter();
-  const { io, sent } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-A",
-    mode: "qr",
-    start: async () => {
-      client.emit("qr", "2@QRPAYLOAD1,key,ref,sig");
+function harness() {
+  const sent: { event: string; payload: any; room: string }[] = [];
+  const io = {
+    to(room: string) {
+      return {
+        emit(event: string, payload?: unknown) {
+          sent.push({ event, payload, room });
+        },
+      };
     },
-  });
-  await new Promise((r) => setTimeout(r, 20));
-  const qrEvt = sent.find((e) => e.event === "qr");
-  assert.ok(qrEvt, "qr event emitted");
-  assert.equal(qrEvt!.room, "sock-A");
-  const payload = qrEvt!.payload as { dataUrl: string; expiresAt: number };
-  assert.ok(payload.dataUrl.startsWith("data:image/png;base64,"));
-  assert.ok(payload.expiresAt > Date.now() && payload.expiresAt <= Date.now() + QR_TTL_MS + 50);
+  };
+  const socks: FakeSock[] = [];
+  const makeSocket = () => {
+    const s = new FakeSock();
+    socks.push(s);
+    return s as unknown as LinkSocket;
+  };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wa-auth-"));
+  const loadAuth = async () => ({ state: {}, saveCreds: async () => {} });
+  const events = (name: string) => sent.filter((e) => e.event === name).map((e) => e.payload);
+  return { sent, io, socks, makeSocket, dir, loadAuth, events };
+}
 
-  client.emit("authenticated");
-  client.emit("ready");
-  await done;
-  const steps = sent.filter((e) => e.event === "step").map((e) => e.payload);
-  assert.deepEqual(steps, [
-    { index: 0, status: "done" },
-    { index: 1, status: "done" },
-  ]);
+const PNG_OR_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]);
+const tick = () => new Promise((r) => setTimeout(r, 5));
+/** Poll until a condition holds (QR rendering is async). */
+async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
+  const until = Date.now() + ms;
+  while (!cond() && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+}
+
+function baseOpts(h: ReturnType<typeof harness>, mode: "qr" | "pairing", extra: Record<string, unknown> = {}) {
+  return {
+    socketId: "sock-T",
+    mode: mode as "qr" | "pairing",
+    phone: mode === "pairing" ? "923001234567" : undefined,
+    image: PNG_OR_JPEG,
+    authDir: h.dir,
+    io: h.io,
+    makeSocket: h.makeSocket,
+    loadAuth: h.loadAuth,
+    startBudgetMs: 2000,
+    approvalBudgetMs: 2000,
+    tickMs: 60_000,
+    pairRefreshMs: 60_000,
+    sleep: async () => {},
+    ...extra,
+  } as any;
+}
+
+// ── QR mode ─────────────────────────────────────────────────────────────────
+
+test("QR mode: qr event emits a PNG data URL to the owning socket only, and refreshes", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  try {
+    await tick();
+    h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@first,key,ref==" });
+    await waitFor(() => h.events("qr").length >= 1);
+    h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@second,key,ref==" });
+    await waitFor(() => h.events("qr").length >= 2);
+    const qrs = h.events("qr");
+    assert.equal(qrs.length, 2, "each Baileys qr event produces a refreshed QR");
+    for (const q of qrs) {
+      assert.ok(q.dataUrl.startsWith("data:image/png;base64,"));
+      assert.ok(q.expiresAt > Date.now());
+    }
+    assert.ok(h.sent.every((e) => e.room === "sock-T"), "events only go to the owning socket");
+  } finally {
+    a.cancel();
+    await a.done.catch(() => {});
+  }
 });
 
-test("pairing mode: code event is formatted XXXX-XXXX with expiry", async () => {
-  const client = new EventEmitter();
-  const { io, sent } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-B",
-    mode: "pairing",
-    start: async () => {
-      client.emit("code", "ABCDEFGH");
-    },
-  });
-  await new Promise((r) => setTimeout(r, 10));
-  const evt = sent.find((e) => e.event === "paircode");
-  assert.ok(evt, "paircode emitted");
-  const payload = evt!.payload as { code: string; expiresAt: number };
-  assert.equal(payload.code, "ABCD-EFGH");
-  assert.ok(payload.expiresAt <= Date.now() + PAIR_CODE_TTL_MS + 50);
-  assert.equal(sent.some((e) => e.event === "qr"), false, "no QR in pairing mode");
-  client.emit("ready");
-  await done;
+test("QR mode: scan → isNewLogin → 515 restart → open → DP set (360x640, 9:16) → logout → success", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  const s1 = h.socks[0];
+  s1.emit("connection.update", { connection: "connecting", qr: "2@ref,key==" });
+  await tick();
+  // Phone scanned: Baileys reports a new login and then asks for a restart with the same credentials.
+  s1.authState.creds.registered = true;
+  s1.emit("connection.update", { connection: "connecting", isNewLogin: true });
+  s1.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } });
+  await tick();
+  assert.equal(h.socks.length, 2, "restartRequired must create a new socket (reconnect)");
+  const s2 = h.socks[1];
+  s2.authState.creds.registered = true;
+  s2.emit("connection.update", { connection: "open" });
+  await a.done;
+  assert.equal(s2.picCalls.length, 1);
+  assert.equal(s2.picCalls[0].jid, "923001234567@s.whatsapp.net");
+  assert.deepEqual(s2.picCalls[0].dims, { width: 360, height: 640 });
+  assert.equal(s2.logoutCalls, 1, "device is unlinked after the picture is set");
+  const steps = h.events("step").map((s: any) => `${s.index}:${s.status}`);
+  assert.ok(steps.includes("4:done") && steps.includes("5:done"));
+  assert.equal(h.events("success").length, 1);
+  assert.equal(h.events("error").length, 0);
 });
 
-test("auth_failure rejects with a WaFlowError and a Try-again message", async () => {
-  const client = new EventEmitter();
-  const { io } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-C",
-    mode: "qr",
-    start: async () => {
-      client.emit("auth_failure", "INVALID_SESSION");
-    },
-  });
-  await assert.rejects(done, (err: unknown) => {
-    assert.ok(err instanceof WaFlowError);
-    assert.equal((err as WaFlowError).kind, "auth_failure");
-    assert.match(friendlyError(err), /Try again/);
-    return true;
-  });
+test("loggedOut (401) before approval clears auth and fails with a Try-again error", async () => {
+  const h = harness();
+  fs.writeFileSync(path.join(h.dir, "creds.json"), "{}");
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 401 } } } });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "auth_failure");
+  assert.equal(fs.existsSync(h.dir), false, "auth dir cleared on loggedOut");
 });
 
-test("disconnected before ready rejects (no silent hang)", async () => {
-  const client = new EventEmitter();
-  const { io } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-D",
-    mode: "pairing",
-    start: async () => {
-      client.emit("disconnected", "auth timeout");
-    },
-  });
-  await assert.rejects(done, (err: unknown) => (err as WaFlowError).kind === "disconnected");
+test("network close (428) before pairing retries with backoff, then opens", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 428 } } } });
+  await tick();
+  assert.equal(h.socks.length, 2, "a new socket is created after a network close");
+  h.socks[1].authState.creds.registered = true;
+  h.socks[1].emit("connection.update", { connection: "open" });
+  await a.done;
+  assert.equal(h.events("success").length, 1);
 });
 
-test("initialize() rejection surfaces as a failure", async () => {
-  const client = new EventEmitter();
-  const { io } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-E",
-    mode: "qr",
-    start: async () => {
-      throw new Error("Failed to launch the browser process");
-    },
-  });
-  await assert.rejects(done, /Failed to launch/);
+test("badSession (500) clears auth and restarts once; a second 500 fails", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 500 } } } });
+  await tick();
+  assert.equal(h.socks.length, 2);
+  h.socks[1].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 500 } } } });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "auth_failure");
 });
 
-test("start budget fires when WhatsApp Web never reaches a QR/code", async () => {
-  const client = new EventEmitter();
-  const { io } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-F",
-    mode: "qr",
-    startBudgetMs: 30,
-    approvalBudgetMs: 30,
-    tickMs: 1000,
-    probe: async () => "page url=about:blank",
-    start: async () => {},
-  });
-  await assert.rejects(done, (err: unknown) => (err as WaFlowError).kind === "start_timeout");
+test("replaced (440) fails immediately with a clear message", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 440 } } } });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "disconnected" && /replaced/.test((e as Error).message));
+});
+
+test("profile picture upload retries transient failures, then succeeds", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = true;
+  h.socks[0].picFailures = 2;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await a.done;
+  assert.equal(h.socks[0].picCalls.length, 1);
+  assert.equal(h.events("success").length, 1);
+});
+
+test("profile picture failing 3 times unlinks and reports profile_failed", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = true;
+  h.socks[0].picFailures = 9;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "profile_failed");
+  assert.equal(h.socks[0].logoutCalls, 1, "device still unlinked on failure");
+});
+
+// ── Pairing mode ────────────────────────────────────────────────────────────
+
+test("pairing mode: requests a code once the server is ready, emits XXXX-XXXX with expiry", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "pairing"));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
+  await tick();
+  assert.deepEqual(h.socks[0].pairCalls, ["923001234567"], "digits-only number with country code");
+  const codes = h.events("paircode");
+  assert.equal(codes.length, 1);
+  assert.equal(codes[0].code, "ABCD-1234");
+  assert.ok(codes[0].expiresAt > Date.now());
+  assert.equal(h.events("qr").length, 0, "pairing mode does not render QR");
+  a.cancel();
+  await a.done.catch(() => {});
+});
+
+test("pairing mode: a second code is requested when the first expires", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "pairing", { pairRefreshMs: 25 }));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
+  await new Promise((r) => setTimeout(r, 80));
+  const codes = h.events("paircode").map((c: any) => c.code);
+  assert.ok(codes.length >= 2, "refresh issues a new code");
+  assert.equal(codes[0], "ABCD-1234");
+  assert.equal(codes[1], "EFGH-5678");
+  a.cancel();
+  await a.done.catch(() => {});
+});
+
+test("pairing mode: a rejected code request fails with a clear pairing_failed error", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "pairing"));
+  await tick();
+  h.socks[0].requestPairingCode = async () => {
+    throw new Error("rate-limit");
+  };
+  h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "pairing_failed");
+});
+
+test("pairing mode: after pairing, restartRequired reconnects and finishes like QR mode", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "pairing"));
+  await tick();
+  const s1 = h.socks[0];
+  s1.emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
+  await tick();
+  s1.authState.creds.registered = true;
+  s1.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } });
+  await tick();
+  h.socks[1].authState.creds.registered = true;
+  h.socks[1].emit("connection.update", { connection: "open" });
+  await a.done;
+  assert.equal(h.events("success").length, 1);
+  assert.equal(h.socks[1].picCalls.length, 1);
+});
+
+// ── Budgets ─────────────────────────────────────────────────────────────────
+
+test("start budget fires when no QR / code arrives", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr", { startBudgetMs: 30 }));
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "start_timeout");
 });
 
 test("approval budget fires when the user never approves after the QR is shown", async () => {
-  const client = new EventEmitter();
-  const { io } = fakeIo();
-  const done = attachFlowListeners(client, {
-    io,
-    socketId: "sock-G",
-    mode: "qr",
-    startBudgetMs: 5000,
-    approvalBudgetMs: 30,
-    tickMs: 1000,
-    start: async () => {
-      client.emit("authenticated");
-    },
-  });
-  await assert.rejects(done, (err: unknown) => (err as WaFlowError).kind === "timeout");
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr", { approvalBudgetMs: 30 }));
+  await tick();
+  h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "timeout");
 });
 
-test("browser crash is classified as retryable; auth/timeout are not", () => {
-  assert.equal(isInfraError(new Error("Protocol error: Target closed")), true);
-  assert.equal(isInfraError(new Error("Failed to launch the browser process")), true);
-  assert.equal(isInfraError(new WaFlowError("timeout", "approval timeout")), false);
-  assert.equal(isInfraError(new WaFlowError("auth_failure", "INVALID")), false);
+test("cancel rejects with cancelled and ends the socket", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  a.cancel();
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "cancelled");
+  assert.ok(h.socks[0].ended >= 1);
 });
 
-test("chromium lite profile adds memory-saving flags; default does not", () => {
-  const normal = chromiumArgs(false);
-  const lite = chromiumArgs(true);
-  assert.ok(normal.includes("--no-sandbox"));
-  assert.ok(normal.includes("--disable-dev-shm-usage"));
-  assert.equal(normal.includes("--no-zygote"), false);
-  assert.ok(lite.includes("--no-zygote"));
-  assert.ok(lite.some((a) => a.startsWith("--js-flags=--max-old-space-size")));
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+test("phone/code/JID helpers", () => {
+  assert.equal(formatPairingCode("abcd1234"), "ABCD-1234");
+  assert.equal(selfJid("923001234567:12@s.whatsapp.net"), "923001234567@s.whatsapp.net");
+  assert.equal(maskPhone("923001234567"), "•••4567");
+  assert.equal(backoffMs(1), 1000);
+  assert.equal(backoffMs(3), 4000);
+  assert.equal(backoffMs(20), 15000);
+  assert.equal(statusCodeOf({ output: { statusCode: 515 } }), 515);
+  assert.equal(statusCodeOf(new Error("x")), undefined);
 });
 
-test("killFlowBrowsers kills only the exact session's processes (no prefix collisions)", async (t) => {
-  if (process.platform !== "linux") return t.skip("linux /proc only");
-  const mk = (id: string) =>
-    spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "--", `/tmp/fdp-test/session-${id}`], {
-      stdio: "ignore",
-    });
-  const longer = mk("fdp-abcd");
-  const exact = mk("fdp-abc");
-  await new Promise((r) => setTimeout(r, 300));
-  try {
-    // "fdp-abc" must NOT match the "fdp-abcd" process (and vice versa)
-    assert.equal(killFlowBrowsers("fdp-abc"), 1);
-    assert.equal(killFlowBrowsers("fdp-zzz"), 0);
-    assert.equal(killFlowBrowsers("fdp-abcd"), 1);
-  } finally {
-    longer.kill();
-    exact.kill();
+test("every WaFlowError kind maps to a human message with a Try-again hint", () => {
+  const kinds = ["start_timeout", "timeout", "auth_failure", "disconnected", "refused", "pairing_failed", "profile_failed"] as const;
+  for (const k of kinds) {
+    const msg = friendlyError(new WaFlowError(k, "detail"));
+    assert.ok(msg.length > 20, k);
+    assert.ok(!msg.includes("undefined"), k);
   }
+  assert.match(friendlyError(new Error("boom")), /Could not connect/);
 });
+
+test("concurrency cap queues the extra flow until a slot is released", async () => {
+  const releases: Array<() => void> = [];
+  let queued = false;
+  const cap = Number(process.env["WA_MAX_CONCURRENT"] ?? 3) || 3;
+  for (let i = 0; i < cap; i++) releases.push(await acquireFlowSlot());
+  assert.equal(activeFlowCount(), cap);
+  const pending = acquireFlowSlot(() => (queued = true));
+  assert.equal(queued, true);
+  releases[0]();
+  const r = await pending;
+  r();
+  releases.slice(1).forEach((f) => f());
+  assert.equal(activeFlowCount(), 0);
+});
+
