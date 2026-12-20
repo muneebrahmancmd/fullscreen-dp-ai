@@ -1,5 +1,6 @@
 import sharp from "sharp";
 import fs from "fs";
+import { createHash } from "node:crypto";
 
 /**
  * GIF DP pipeline (used only when the user picks "GIF" mode; the picture pipeline is separate).
@@ -87,19 +88,8 @@ export async function buildAnimatedWebp(source: Buffer, keep: number, delays: nu
 export const FRAME_CYCLE_SIZE: { width: number; height: number } = { width: 405, height: 720 };
 /** Frames sampled evenly from the GIF for the loop. */
 export const GIF_LOOP_FRAMES = 10;
-/** Loop interval: start 2750 ms (2500–3000), +250 ms after each rate limit, capped at 4000 ms. */
-export const LOOP_INTERVAL_START_MS = 2750;
-export const LOOP_INTERVAL_MAX_MS = 4000;
-export const LOOP_INTERVAL_STEP_MS = 250;
-/** On rate-overlimit the loop pauses this long, then resumes on the same frame. */
-export const RATE_LIMIT_PAUSE_MS = 20_000;
-/** A live session lasts 150 s by default (at least 120 s), and can never exceed 10 minutes. */
-export const GIF_SESSION_MS = 150_000;
-export const GIF_SESSION_MAX_MS = 600_000;
 /** Three refused frames in a row end the session. */
 export const LOOP_MAX_CONSECUTIVE_REFUSALS = 3;
-/** Wait once after a rate-overlimit before the first frame, when nothing has been accepted yet. */
-export const RATE_LIMIT_BACKOFF_MS = 20_000;
 /** Hard limits so the GIF flow can never hang. */
 export const GIF_UPLOAD_TIMEOUT_MS = 15_000;
 export const GIF_LADDER_BUDGET_MS = 90_000;
@@ -220,4 +210,96 @@ export async function processGifDp(filePath: string): Promise<GifDpResult> {
     keep,
     keptDelays,
   };
+}
+
+// ── Pacing, frame distinctness and viewer hashes (round 4) ───────────────────
+
+/**
+ * Pacing, from the live logs (Railway 37cbc4c7, 2026-12-20): 5 changes accepted in ~13 s at 2.75 s
+ * spacing, then rejected; the next change was accepted ~70 s after the first rejection, and a later
+ * run was blocked for the rest of the session. So WhatsApp allows a short burst and then a slow trickle.
+ * Design: base cadence 15 s (4 per minute). A rate limit holds the SAME frame for 60 s, then 120 s, then
+ * 120 s (cap). No retries inside a penalty. Never more than 5 change attempts in any 60 s window.
+ */
+export const LOOP_INTERVAL_START_MS = 15_000;
+export const LOOP_INTERVAL_MAX_MS = 120_000;
+/** First penalty after a rate limit; doubles per consecutive limit, capped at LOOP_INTERVAL_MAX_MS. */
+export const RATE_LIMIT_PAUSE_MS = 60_000;
+/** Maximum change attempts allowed in any 60 s window (test invariant). */
+export const MAX_ATTEMPTS_PER_60S = 5;
+/** A live session lasts 600 s (10 min) by default and can never exceed 10 minutes. */
+export const GIF_SESSION_MS = 600_000;
+export const GIF_SESSION_MAX_MS = 600_000;
+/** Phase A (before frame 1 is accepted): rate-limit waits, the same penalty table. */
+export const RATE_LIMIT_BACKOFF_MS = RATE_LIMIT_PAUSE_MS;
+/** Mean absolute grey difference (0–255, 32×32) below which two frames count as near-duplicates. */
+export const DISTINCT_MIN_DIFF = 6;
+
+/** Penalty after the k-th consecutive rate limit (k ≥ 1): 60 s, 120 s, 120 s (cap). Pure. */
+export function rateLimitPenaltyMs(consecutive: number): number {
+  if (consecutive <= 0) return 0;
+  return Math.min(LOOP_INTERVAL_MAX_MS, RATE_LIMIT_PAUSE_MS * 2 ** (consecutive - 1));
+}
+
+/** Short hash for logs (first 8 hex chars of SHA-256). */
+export function sha8(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex").slice(0, 8);
+}
+
+/** Viewer-side check: the stored picture changed since the last check (null = first check). Pure. */
+export function hashChanged(previous: string | null, next: string): boolean {
+  return previous === null || previous !== next;
+}
+
+/** Mean absolute difference between two equal-size greyscale signatures (0–255). Pure. */
+export function frameDistance(a: Buffer, b: Buffer): number {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return 255;
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += Math.abs(a[i]! - b[i]!);
+  return sum / n;
+}
+
+/**
+ * Greedy distinct selection in GIF order: keep a candidate only if it differs from EVERY frame already
+ * kept by at least `minDiff`. Returns positions into `sigs`. Pure.
+ */
+export function selectDistinctIndices(sigs: Buffer[], max: number, minDiff: number = DISTINCT_MIN_DIFF): { picked: number[]; minPairDiff: number } {
+  const picked: number[] = [];
+  for (let i = 0; i < sigs.length && picked.length < max; i++) {
+    if (picked.every((p) => frameDistance(sigs[p]!, sigs[i]!) >= minDiff)) picked.push(i);
+  }
+  let minPairDiff = picked.length > 1 ? Number.POSITIVE_INFINITY : 255;
+  for (let a = 0; a < picked.length; a++) {
+    for (let b = a + 1; b < picked.length; b++) {
+      minPairDiff = Math.min(minPairDiff, frameDistance(sigs[picked[a]!]!, sigs[picked[b]!]!));
+    }
+  }
+  return { picked, minPairDiff: Math.round(minPairDiff * 10) / 10 };
+}
+
+/** 32×32 greyscale raw signature of one GIF page. */
+async function frameSignature(source: Buffer, page: number): Promise<Buffer> {
+  return sharp(source, { page }).resize(32, 32, { fit: "fill" }).greyscale().raw().toBuffer();
+}
+
+/**
+ * Plan the loop: candidates evenly spread over the GIF, distinct frames kept (near-duplicates skipped),
+ * up to `maxFrames`, rendered at width×height JPEG. Returns hashes for logs.
+ */
+export async function planLoopFrames(
+  source: Buffer,
+  keep: number,
+  maxFrames: number,
+  width: number,
+  height: number,
+  minDiff: number = DISTINCT_MIN_DIFF,
+): Promise<{ indices: number[]; frames: Buffer[]; frameHashes: string[]; minPairDiff: number; candidates: number }> {
+  const candidates = sampledIndices(keep, Math.max(maxFrames * 4, 40));
+  const sigs: Buffer[] = [];
+  for (const page of candidates) sigs.push(await frameSignature(source, page));
+  const { picked, minPairDiff } = selectDistinctIndices(sigs, maxFrames, minDiff);
+  const indices = picked.map((i) => candidates[i]!);
+  const frames = await extractSampledFrames(source, indices, width, height);
+  return { indices, frames, frameHashes: frames.map(sha8), minPairDiff, candidates: candidates.length };
 }
