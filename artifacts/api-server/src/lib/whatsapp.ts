@@ -35,7 +35,7 @@ export const QR_TTL_MS = 20_000; // WhatsApp rotates QR codes roughly every 20-6
 export const PAIR_CODE_TTL_MS = 120_000; // re-request a pairing code this often while waiting for approval
 export const MAX_RECONNECTS = 8; // network-level reconnects per attempt before failing
 export const MAX_CONCURRENT_FLOWS = Math.max(1, Number(process.env["WA_MAX_CONCURRENT"] ?? 3) || 3);
-const BACKOFF_BASE_MS = 1_000;
+const BACKOFF_BASE_MS = 1_000; export const UNLINK_TIMEOUT_MS = 15_000; /* max wait for sock.logout() + connection close (auto-unlink) */ export const CONFIRM_MESSAGE_TIMEOUT_MS = 8_000; /* confirmation DM must never block auto-unlink */
 const BACKOFF_MAX_MS = 15_000;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
@@ -159,13 +159,13 @@ export interface LinkAttemptOptions {
   startBudgetMs?: number;
   approvalBudgetMs?: number;
   tickMs?: number;
-  pairRefreshMs?: number;
+  pairRefreshMs?: number; unlinkTimeoutMs?: number; /* tests shrink the auto-unlink wait */
   sleep?: (ms: number) => Promise<void>;
 }
 
 export interface LinkAttempt {
   done: Promise<void>;
-  cancel(): void;
+  cancel(): Promise<void>; /* resolves after auto-unlink cleanup */
 }
 
 type SocketOutcome =
@@ -203,7 +203,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   let settled = false;
   let shown = false; // QR or pairing code visible to the user
-  let activeSock: LinkSocket | null = null;
+  let activeSock: LinkSocket | null = null; let paired = false; /* companion exists on the phone once pairing is accepted */ let alreadyLoggedOut = false; let terminating = false; let unlinkPromise: Promise<boolean> | null = null; const unlinkTimeoutMs = o.unlinkTimeoutMs ?? UNLINK_TIMEOUT_MS;
   let resolveDone!: () => void;
   let rejectDone!: (e: unknown) => void;
   const done = new Promise<void>((res, rej) => {
@@ -226,17 +226,11 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     ticker = pairRefresh = null;
   };
 
-  const fail = (error: WaFlowError) => {
+  const withTimeout = async <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => { let timer: NodeJS.Timeout | undefined; try { return await Promise.race([p, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + ms + "ms")), ms); })]); } finally { if (timer) clearTimeout(timer); } }; const unlink = (sock: LinkSocket, reason: string): Promise<boolean> => { if (unlinkPromise) return unlinkPromise; unlinkPromise = (async (): Promise<boolean> => { const meId = sock.authState.creds.me?.id ?? sock.user?.id; if (alreadyLoggedOut) { log("auto-unlink already confirmed by 401 loggedOut; cleaning session creds", { reason }); } else if (!paired && !meId) { log("auto-unlink skipped: device was never paired", { reason }); try { sock.end(undefined); } catch { /* ignore */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); return false; } else { log("auto-unlink start: calling sock.logout() to remove companion device from Linked Devices", { reason }); let closeCode: number | undefined; let resolveClose: () => void = () => undefined; const closed = new Promise<void>((resolve) => { resolveClose = resolve; }); try { sock.ev.on("connection.update", (u: ConnectionUpdate) => { if (u.connection === "close") { closeCode = statusCodeOf(u.lastDisconnect?.error); resolveClose(); } }); } catch { /* socket already gone */ } let lastErr: unknown = null; for (let attemptNo = 1; attemptNo <= 2; attemptNo++) { try { await withTimeout(sock.logout("Fullscreen DP AI: auto-unlinking device after profile picture set"), unlinkTimeoutMs, "sock.logout()"); log("sock.logout() resolved; waiting for connection close to confirm unlink", { reason, attempt: attemptNo }); lastErr = null; break; } catch (err) { lastErr = err; log("sock.logout() attempt failed", { reason, attempt: attemptNo, err: String(err).slice(0, 160) }); if (String(err).includes("timed out")) break; if (attemptNo < 2) await sleep(1_000); } } if (!lastErr) { await Promise.race([closed, sleep(Math.min(3_000, unlinkTimeoutMs))]); log(closeCode === 401 ? "auto-unlink confirmed: connection closed 401 loggedOut, companion removed" : "auto-unlink done: WhatsApp acknowledged logout, close code " + String(closeCode ?? "pending"), { reason, closeCode: closeCode ?? null }); } else { log("auto-unlink FAILED after retries; device may need manual removal in Linked Devices", { reason, err: String(lastErr).slice(0, 160) }); } } try { sock.end(undefined); } catch { /* already closed */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); log("session creds cleaned after auto-unlink", { reason }); return true; })(); return unlinkPromise; }; const fail = (error: WaFlowError) => {
     if (settled) return;
     settled = true;
     clearTimers();
-    log("attempt failed", { kind: error.kind, reason: error.message });
-    try {
-      activeSock?.end(undefined);
-    } catch {
-      /* already closed */
-    }
-    rejectDone(error);
+    log("attempt failed; auto-unlinking device before settling", { kind: error.kind, reason: error.message }); terminating = true; const sockToUnlink = activeSock; void (async () => { if (sockToUnlink) await unlink(sockToUnlink, "failure:" + error.kind); rejectDone(error); })();
   };
 
   const succeed = () => {
@@ -315,7 +309,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         }
       };
 
-      sock.ev.on("creds.update", () => {
+      sock.ev.on("creds.update", () => { if (sock.authState.creds.me?.id) paired = true;
         auth.saveCreds().catch((err: unknown) => log("saveCreds failed", { err: String(err).slice(0, 160) }));
       });
 
@@ -336,7 +330,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         if (u.isNewLogin) {
           emit("step", { index: 0, status: "done" });
           emit("step", { index: 1, status: "done" });
-          log("authenticated (pairing accepted)");
+          paired = true; log("authenticated (pairing accepted); companion device exists and will be auto-unlinked");
         }
 
         if (u.qr && o.mode === "qr" && !finishing) {
@@ -368,7 +362,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
             return;
           }
           if (finishing) return;
-          finishing = true;
+          paired = true; finishing = true;
           void finishLink(sock).then(
             () => {
               end({ kind: "success" });
@@ -383,15 +377,14 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
           if (finishing) return; // our own logout closes the socket; finishLink() already resolves
           if (pairRefresh) clearInterval(pairRefresh);
           pairRefresh = null;
-          activeSock = null;
-          end(classifyClose(code, registered, u));
+          /* keep activeSock so fail() can auto-unlink on a terminal close */ end(classifyClose(code, registered, u));
         }
       });
     });
   };
 
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
-  const finishLink = async (sock: LinkSocket): Promise<void> => {
+  const finishLink = async (sock: LinkSocket): Promise<void> => { paired = true; clearTimers(); log("DP flow finishing: approval/start timers cleared so a timeout cannot interrupt auto-unlink");
     emit("step", { index: 2, status: "done" });
     const jid = selfJid(sock.user?.id ?? sock.authState.creds.me?.id ?? "");
     log("ready: setting profile picture", { jid: maskPhone(jid.split("@")[0]), imageBytes: o.image.length });
@@ -408,39 +401,25 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         if (i < 3) await sleep(1200 * i);
       }
     }
-    if (lastErr) {
-      await unlink(sock);
+    if (lastErr) { log("profile picture set failed; auto-unlinking device anyway"); await unlink(sock, "profile_failed");
       throw new WaFlowError("profile_failed", String(lastErr instanceof Error ? lastErr.message : lastErr).slice(0, 160));
     }
     emit("step", { index: 4, status: "done" });
     log("profile picture set", { width: usedVariant.width, height: usedVariant.height, bytes: usedVariant.buf.length });
 
     try {
-      await sock.sendMessage(jid, {
-        text: "✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set successfully.\n\nThis device is now unlinked from WhatsApp. 🔒",
-      });
+      await withTimeout(sock.sendMessage(jid, {
+        text: "✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set successfully.\n\nThis device will now be unlinked automatically from WhatsApp. No manual removal needed.", }), CONFIRM_MESSAGE_TIMEOUT_MS, "sendMessage");
     } catch {
       /* confirmation is a bonus */
     }
-    await unlink(sock);
+    log("profile picture set success; auto-unlinking device now (sock.logout)"); await unlink(sock, "dp_set_success"); if (terminating) return;
     emit("step", { index: 5, status: "done" });
     emit("success", {});
-    log("success: device unlinked");
+    log("success: DP set and auto-unlink finished (see auto-unlink logs above)");
   };
 
-  const unlink = async (sock: LinkSocket) => {
-    try {
-      await sock.logout();
-      log("logged out (device unlinked)");
-    } catch (err) {
-      log("logout failed (device may need manual removal)", { err: String(err).slice(0, 160) });
-      try {
-        sock.end(undefined);
-      } catch {
-        /* ignore */
-      }
-    }
-  };
+  /* auto-unlink helper is defined above: sock.logout() + wait for connection close + clean session creds */
 
   /** Map a Baileys close to the next step. */
   const classifyClose = (code: number | undefined, registered: boolean, u: ConnectionUpdate): SocketOutcome => {
@@ -448,8 +427,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     switch (code) {
       case 515: // restartRequired: normal right after pairing; reconnect with the SAME credentials
         return { kind: "restart", reason: "restartRequired after pairing" };
-      case 401: // loggedOut: device removed from Linked Devices or logged out
-        clearAuth(o.authDir);
+      case 401: /* loggedOut: companion already removed */ alreadyLoggedOut = true; paired = true; clearAuth(o.authDir);
         return { kind: "fail", error: new WaFlowError("auth_failure", `loggedOut 401`) };
       case 500: // badSession: clear and start once more from a fresh QR
         clearAuth(o.authDir);
@@ -508,17 +486,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   return {
     done,
-    cancel() {
-      if (settled) return;
-      settled = true;
-      clearTimers();
-      log("attempt cancelled");
-      try {
-        activeSock?.end(undefined);
-      } catch {
-        /* ignore */
-      }
-      rejectDone(new WaFlowError("cancelled", "cancelled"));
+    async cancel() { if (settled) return; settled = true; terminating = true; clearTimers(); log("attempt cancelled; auto-unlinking device before settling"); const sockToUnlink = activeSock; if (sockToUnlink) await unlink(sockToUnlink, "cancelled"); rejectDone(new WaFlowError("cancelled", "cancelled"));
     },
   };
 }
@@ -568,7 +536,7 @@ interface ActiveFlow {
   socketId: string;
   authDir: string;
   attempt: LinkAttempt | null;
-  cancelled: boolean;
+  cancelled: boolean; phone?: string;
 }
 
 const flows = new Map<string, ActiveFlow>();
@@ -579,7 +547,7 @@ export async function cancelWhatsAppFlow(socketId: string): Promise<void> {
   if (!flow) return;
   flow.cancelled = true;
   flows.delete(socketId);
-  flow.attempt?.cancel();
+  await flow.attempt?.cancel(); /* wait for auto-unlink before deleting session creds */
   fs.rmSync(flow.authDir, { recursive: true, force: true });
   logger.info({ socketId }, "[whatsapp] flow cancelled");
 }
@@ -640,9 +608,9 @@ export interface WhatsAppOptions {
 
 export async function processWhatsApp({ mode, phone, filePath, socketId, io }: WhatsAppOptions): Promise<void> {
   // One active flow per socket: drop any previous attempt first.
-  await cancelWhatsAppFlow(socketId);
+  await cancelWhatsAppFlow(socketId); if (phone) { for (const other of [...flows.values()]) { if (other.socketId !== socketId && other.phone === phone) { logger.info({ socketId, phone: maskPhone(phone) }, "[whatsapp] cancelling previous flow for same number so only one device links"); await cancelWhatsAppFlow(other.socketId); } } }
 
-  const flow: ActiveFlow = { socketId, authDir: sessionDirFor(socketId), attempt: null, cancelled: false };
+  const flow: ActiveFlow = { socketId, authDir: sessionDirFor(socketId), attempt: null, cancelled: false, phone };
   flows.set(socketId, flow);
   let release: (() => void) | null = null;
 
