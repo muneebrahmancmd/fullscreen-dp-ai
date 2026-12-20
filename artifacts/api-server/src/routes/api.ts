@@ -11,6 +11,7 @@ import { processWhatsApp, type PairMode, type DpType } from "../lib/whatsapp.js"
 import { isGifBuffer } from "../lib/gif-dp.js";
 import { normalizePhone } from "../lib/phone.js";
 import { logger } from "../lib/logger.js";
+import { MAX_UPLOAD_BYTES, START_ERRORS, isDuplicateAttempt, multerErrorToStart } from "../lib/start-errors.js";
 
 const router = Router();
 
@@ -25,7 +26,21 @@ const storage = multer.diskStorage({
   },
 });
 
-const upload = multer({ storage });
+const upload = multer({ storage, limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 } });
+
+// Wraps multer so an oversize upload gets a specific 413 JSON answer instead of
+// an unhandled error page the browser reports as a network failure.
+function uploadImage(req: Request, res: Response, next: NextFunction): void {
+  upload.single("image")(req, res, (err: unknown) => {
+    if (err) {
+      const mapped = multerErrorToStart(err);
+      logger.warn({ code: mapped?.code ?? "upload-error", reason: String(err), limitBytes: MAX_UPLOAD_BYTES }, "start rejected: upload");
+      res.status(mapped ? 413 : 400).json(mapped ?? { code: "upload-error", error: "Upload failed. Try again." });
+      return;
+    }
+    next();
+  });
+}
 
 let io: SocketIOServer | null = null;
 
@@ -47,12 +62,14 @@ function requireActiveAccess(req: Request, res: Response, next: NextFunction): v
     return;
   }
   if (!req.user) {
-    res.status(401).json({ error: "Not authenticated" });
+    logger.warn({ path: req.path, code: "session-expired" }, "start rejected: no session");
+    res.status(401).json(START_ERRORS.sessionExpired());
     return;
   }
   const user = req.user as User;
   if (!user.accessGranted || user.revoked) {
-    res.status(403).json({ error: "Access has not been granted for this account" });
+    logger.warn({ path: req.path, code: "access-denied" }, "start rejected: access");
+    res.status(403).json(START_ERRORS.accessDenied());
     return;
   }
   next();
@@ -176,8 +193,12 @@ router.post("/verify-code", (req: Request, res: Response) => {
   res.json({ success: true });
 });
 
-router.post("/start", requireActiveAccess, upload.single("image"), async (req: Request, res: Response) => {
-  const { phone, socketId, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; pacing?: string; experimentRaw?: string };
+router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res: Response) => {
+  const { phone, socketId, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; pacing?: string; experimentRaw?: string; attemptId?: string };
+  const reject = (status: number, body: { code: string; error: string; limitBytes?: number }, bytes?: number) => {
+    logger.warn({ code: body.code, reason: body.error, bytes, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId }, "start rejected");
+    res.status(status).json(body);
+  };
   // GIF options. Safe pacing is the default. Burst and the raw experiment are explicit opt-ins.
   const pacing: "safe" | "burst" = pacingRaw === "burst" ? "burst" : "safe";
   const experimentRaw = experimentRawRaw === "1" || experimentRawRaw === "true";
@@ -186,13 +207,21 @@ router.post("/start", requireActiveAccess, upload.single("image"), async (req: R
   // Picture is the default and keeps the existing flow. "gif" selects the animated pipeline.
   if (dpTypeRaw !== undefined && dpTypeRaw !== "" && dpTypeRaw !== "picture" && dpTypeRaw !== "gif") {
     if (file?.path) fs.unlink(file.path, () => {});
-    res.status(400).json({ error: "Unknown DP type. Choose Picture or GIF." });
+    reject(400, START_ERRORS.badDpType(), file?.size);
     return;
   }
   const dpType: DpType = dpTypeRaw === "gif" ? "gif" : "picture";
 
   if (!file) {
-    res.status(400).json({ error: "No image uploaded" });
+    reject(400, START_ERRORS.noFile());
+    return;
+  }
+
+  // Duplicate attempt (client retried after a dropped response): accept without starting a second flow.
+  if (isDuplicateAttempt(attemptId)) {
+    if (file.path) fs.unlink(file.path, () => {});
+    logger.info({ attemptId }, "start duplicate attempt ignored");
+    res.json({ success: true, mode: pairMode, duplicate: true });
     return;
   }
 
@@ -200,14 +229,14 @@ router.post("/start", requireActiveAccess, upload.single("image"), async (req: R
     const head = await fs.promises.readFile(file.path).then((b) => b.subarray(0, 6)).catch(() => Buffer.alloc(0));
     if (!isGifBuffer(head)) {
       if (file.path) fs.unlink(file.path, () => {});
-      res.status(400).json({ error: "GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture mode for photos." });
+      reject(400, START_ERRORS.notGif(), file.size);
       return;
     }
   }
 
   if (!socketId) {
     if (file.path) fs.unlink(file.path, () => {});
-    res.status(400).json({ error: "Missing socketId — refresh the page and try again." });
+    reject(400, START_ERRORS.missingSocket(), file.size);
     return;
   }
 
@@ -216,12 +245,13 @@ router.post("/start", requireActiveAccess, upload.single("image"), async (req: R
     const parsed = normalizePhone(phone ?? "");
     if (!parsed.ok) {
       if (file.path) fs.unlink(file.path, () => {});
-      res.status(400).json({ error: parsed.error });
+      reject(400, { code: "bad-phone", error: parsed.error }, file.size);
       return;
     }
     normalizedPhone = parsed.phone;
   }
 
+  logger.info({ bytes: file.size, mode: pairMode, dpType, pacing, experimentRaw: experimentRaw && dpType === "gif", attemptId }, "start accepted");
   res.json({ success: true, mode: pairMode });
 
   if (!io) return;

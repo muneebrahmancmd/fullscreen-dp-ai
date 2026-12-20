@@ -116,7 +116,13 @@ app.use(passport.session());
 // Static files (public folder). index:false so "/" falls through to the
 // requireAuth route below instead of being served unauthenticated.
 const publicDir = path.join(__dirname, "..", "public");
-app.use(express.static(publicDir, { index: false }));
+// Always revalidate HTML so a redeploy is picked up by the browser at once (stale page = old client code).
+app.use(express.static(publicDir, {
+  index: false,
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith(".html")) res.setHeader("Cache-Control", "no-cache, must-revalidate");
+  },
+}));
 
 // Auth middleware
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
@@ -143,6 +149,7 @@ app.use("/api", apiRouter);
 
 // Protected root — serve index.html
 app.get("/", requireAuth, (_req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-cache, must-revalidate");
   res.sendFile(path.join(publicDir, "index.html"));
 });
 

@@ -12,7 +12,7 @@ globalThis.require = createRequire(import.meta.url);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outdir = path.join(root, ".test-build");
-const suites = ["whatsapp.test", "gif-dp.test", "gif-fallback.test", "dp-proof.test"];
+const suites = ["whatsapp.test", "gif-dp.test", "gif-fallback.test", "dp-proof.test", "start-errors.test"];
 
 await build({
   entryPoints: suites.map((n) => path.join(root, "test", `${n}.ts`)),
