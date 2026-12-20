@@ -634,6 +634,7 @@
     <h2 class="success-title">Profile Updated</h2>
     <p class="success-sub">Your fullscreen DP is now live on WhatsApp</p>
     <p class="success-sub" id="gifNote" style="display:none"></p>
+    <pre id="startLog" style="display:none;white-space:pre-wrap;font-size:11px;opacity:.85;margin:8px 0"></pre>
     <div class="proof-box" id="proofBox" style="display:none">
       <button type="button" class="proof-btn" id="copyProofBtn">Copy proof log</button>
       <span class="proof-status" id="proofStatus">Copy this and send it back. It has the timestamps, each attempt, the viewer checks and the Baileys version.</span>
@@ -852,7 +853,15 @@
     document.getElementById('fileInput').addEventListener('change', function() {
       const file = this.files[0];
       if (!file) return;
+      if (file.size > MAX_UPLOAD_BYTES) {
+        uploadedFile = null;
+        this.value = '';
+        showFormError('File too large: ' + (file.size / 1048576).toFixed(1) + ' MB. The limit is ' + (MAX_UPLOAD_BYTES / 1048576) + ' MB. Choose a smaller image or a GIF with fewer frames.');
+        startLog('size-check REJECTED bytes=' + file.size + ' limit=' + MAX_UPLOAD_BYTES);
+        return;
+      }
       uploadedFile = file;
+      startLog('file selected name=' + file.name + ' bytes=' + file.size);
       const reader = new FileReader();
       reader.onload = (e) => {
         uploadedBase64 = e.target.result;
@@ -904,7 +913,37 @@
       el.style.display = 'none';
     }
 
-    // Start button
+    // Start button. Every failure shows the real cause: HTTP status, server code, or the network error.
+    const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+    const startLines = [];
+    function startLog(line) {
+      const t = new Date().toISOString().slice(11, 19);
+      startLines.push(t + ' ' + line);
+      if (startLines.length > 60) startLines.shift();
+      const el = document.getElementById('startLog');
+      if (el) { el.textContent = startLines.join('\n'); el.style.display = 'block'; }
+    }
+    // Wait for the live socket (needed for QR/pairing events). Returns socketId or null after timeoutMs.
+    function waitForSocketId(timeoutMs) {
+      if (socketId) return Promise.resolve(socketId);
+      return new Promise((resolve) => {
+        const started = Date.now();
+        const timer = setInterval(() => {
+          if (socketId || Date.now() - started >= timeoutMs) { clearInterval(timer); resolve(socketId); }
+        }, 200);
+      });
+    }
+    function sessionExpiredError() {
+      const el = document.getElementById('formError');
+      el.innerHTML = '';
+      el.appendChild(document.createTextNode('Session expired — log in again. Your GIF selection is kept: '));
+      const a = document.createElement('a');
+      a.href = '/login.html'; a.textContent = 'Log in'; a.style.color = 'inherit'; a.style.textDecoration = 'underline';
+      el.appendChild(a);
+      el.style.display = 'block';
+    }
+    function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
     document.getElementById('startBtn').addEventListener('click', async () => {
       hideFormError();
       if (connectMode === 'pairing') {
@@ -912,35 +951,71 @@
         if (problem) { showFormError(problem); return; }
       }
       if (!uploadedFile) { showFormError('Please select an image first.'); return; }
+      if (uploadedFile.size > MAX_UPLOAD_BYTES) { showFormError('File too large: ' + (uploadedFile.size / 1048576).toFixed(1) + ' MB. The limit is 10 MB.'); return; }
       if (dpType === 'gif' && uploadedFile.type !== 'image/gif') { showFormError('GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture.'); return; }
-      if (!socketId) { showFormError('Connecting to server, please try again in a moment.'); return; }
+
+      startLog('start pressed type=' + dpType + ' mode=' + connectMode + ' pacing=' + (document.querySelector('input[name="pacing"]:checked')?.value || 'safe') + ' raw=' + (document.getElementById('rawExp').checked ? 1 : 0) + ' bytes=' + uploadedFile.size);
+      if (!socketId) {
+        startLog('waiting for socket (max 5 s)');
+        await waitForSocketId(5000);
+        if (!socketId) {
+          startLog('socket NOT connected after 5 s');
+          showFormError('Live connection to the server is not ready (socket not connected after 5 s). Check your internet and press Start again. Your GIF is still selected.');
+          return;
+        }
+        startLog('socket connected after wait');
+      }
 
       flowActive = true;
       showScreen('screenProcessing');
       resetSteps();
 
-      const formData = new FormData();
-      formData.append('image', uploadedFile);
-      formData.append('mode', connectMode);
-      formData.append('dpType', dpType);
-      formData.append('pacing', document.querySelector('input[name="pacing"]:checked')?.value || 'safe');
-      formData.append('experimentRaw', dpType === 'gif' && document.getElementById('rawExp').checked ? '1' : '0');
-      formData.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
-      formData.append('socketId', socketId);
+      // One attempt id per press. A retry reuses it, so the server never starts two flows for one press.
+      const attemptId = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      const build = () => {
+        const fd = new FormData();
+        fd.append('image', uploadedFile);
+        fd.append('mode', connectMode);
+        fd.append('dpType', dpType);
+        fd.append('pacing', document.querySelector('input[name="pacing"]:checked')?.value || 'safe');
+        fd.append('experimentRaw', dpType === 'gif' && document.getElementById('rawExp').checked ? '1' : '0');
+        fd.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
+        fd.append('socketId', socketId || '');
+        fd.append('attemptId', attemptId);
+        return fd;
+      };
 
-      try {
-        const res = await fetch('/api/start', { method: 'POST', body: formData });
-        if (!res.ok) {
-          const d = await res.json().catch(() => ({}));
-          flowActive = false;
-          showScreen('screenLanding');
-          showFormError(d.error || 'Could not start. Please try again.');
+      let res = null, lastNetErr = null;
+      for (let attempt = 1; attempt <= 2 && !res; attempt++) {
+        try {
+          startLog('POST /api/start attempt=' + attempt);
+          res = await fetch('/api/start', { method: 'POST', body: build(), cache: 'no-store' });
+          startLog('HTTP ' + res.status + ' from /api/start attempt=' + attempt);
+        } catch (err) {
+          lastNetErr = err;
+          startLog('network error attempt=' + attempt + ': ' + (err && err.message ? err.message : String(err)));
+          if (attempt === 1) { startLog('retrying once in 1.5 s (same attempt id)'); await sleep(1500); }
         }
-      } catch {
+      }
+
+      if (!res) {
         flowActive = false;
         showScreen('screenLanding');
-        showFormError('Could not reach the server. Please try again.');
+        showFormError('Could not reach /api/start after 2 tries (' + (lastNetErr && lastNetErr.message ? lastNetErr.message : 'network error') + '). The server did not answer, so nothing was started. Your GIF is still selected: press Start again.');
+        return;
       }
+      if (res.ok) {
+        const okBody = await res.json().catch(() => ({}));
+        startLog('accepted by server' + (okBody.duplicate ? ' (duplicate of earlier attempt, not restarted)' : ''));
+        return;
+      }
+      const d = await res.json().catch(() => ({}));
+      flowActive = false;
+      showScreen('screenLanding');
+      startLog('REJECTED HTTP ' + res.status + ' code=' + (d.code || 'none') + ' error=' + (d.error || 'none'));
+      if (res.status === 401 || d.code === 'session-expired') { sessionExpiredError(); return; }
+      if (res.status === 413 || d.code === 'payload-too-large') { showFormError(d.error || 'File too large.'); return; }
+      showFormError((d.error || 'The server refused the request.') + ' (HTTP ' + res.status + (d.code ? ', ' + d.code : '') + ')');
     });
 
     // Socket events — identical handling for QR and pairing code
