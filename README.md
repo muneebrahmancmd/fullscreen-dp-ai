@@ -12,7 +12,7 @@
 [![Node](https://img.shields.io/badge/Node-24-green.svg)](https://nodejs.org/)
 [![Stars](https://img.shields.io/github/stars/muneebrahmancmd/fullscreen-dp-ai?style=flat)](https://github.com/muneebrahmancmd/fullscreen-dp-ai/stargazers)
 
-**[Live Demo](https://fullscreen-dp-ai.onrender.com)** · [Deploy your own (free)](docs/DEPLOY.md) · [Report a bug](https://github.com/muneebrahmancmd/fullscreen-dp-ai/issues/new) · [Contributing](CONTRIBUTING.md)
+**[Live Demo](https://fullscreen-dp-ai.onrender.com)** (after free deploy — see below) · [Deploy your own in 3 min (free)](docs/DEPLOY.md) · [Report a bug](https://github.com/muneebrahmancmd/fullscreen-dp-ai/issues/new) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
