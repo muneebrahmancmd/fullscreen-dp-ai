@@ -65,7 +65,7 @@ test("qrToDataUrl rejects an empty payload", async () => {
 class FakeSock extends EventEmitter implements LinkSocket {
   ev = { on: (e: string, fn: (...a: any[]) => void) => this.on(e, fn) };
   user = { id: "923001234567:12@s.whatsapp.net" };
-  authState = { creds: { registered: false } };
+  authState = { creds: { registered: false, me: { id: "923001234567:3@s.whatsapp.net" } } };
   pairCalls: string[] = [];
   pairCodes = ["ABCD1234", "EFGH5678"];
   picCalls: { jid: string; size: number; dims?: { width: number; height: number } }[] = [];
