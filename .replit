@@ -38,7 +38,7 @@ externalPort = 3000
 [userenv]
 
 [userenv.shared]
-MASTER_ACCESS_CODE = "muneebrahman56"
+MASTER_ACCESS_CODE = "[REDACTED: rotated — see docs/DEPLOY.md]"
 APP_URL = "https://9ad7c2c3-53a9-4678-a249-d71017d02291-00-1rs8le0wub3w.sisko.replit.dev"
 PUPPETEER_SKIP_DOWNLOAD = "true"
 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = "true"

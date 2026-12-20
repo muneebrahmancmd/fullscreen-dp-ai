@@ -46,7 +46,7 @@ GOOGLE_CLIENT_ID=YOUR_GOOGLE_CLIENT_ID
 GOOGLE_CLIENT_SECRET=YOUR_GOOGLE_CLIENT_SECRET
 SESSION_SECRET=supersecretkey123
 APP_URL=http://localhost:3000
-MASTER_ACCESS_CODE=muneebrahman56
+MASTER_ACCESS_CODE=[REDACTED: rotated — see docs/DEPLOY.md]
 
 ═══════════════════════════════
 DATABASE (db.json — auto created)
@@ -81,7 +81,7 @@ STEP 1 — Google Login:
 STEP 2 — Access Code Gate:
 - After Google login, if user.accessGranted is false:
   - Show a code entry screen
-  - User must enter the exact code: muneebrahman56
+  - User must enter the exact code: [REDACTED: rotated — see docs/DEPLOY.md]
   - If correct: set user.accessGranted = true in db
   - If wrong: show error "Invalid access code"
   - Once approved, they never see this screen again on future logins
