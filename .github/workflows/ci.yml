@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck API server
+        run: pnpm --filter @workspace/api-server run typecheck
+      - name: Build API server
+        run: pnpm --filter @workspace/api-server run build
+      - name: Smoke test (health + login page)
+        run: |
+          cd artifacts/api-server
+          PORT=18080 DEMO_MODE=true node --enable-source-maps ./dist/index.mjs &
+          SRV=$!
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/api/healthz; then break; fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:18080/api/healthz | grep -q '"status":"ok"'
+          curl -sf http://127.0.0.1:18080/login.html | grep -qi "Fullscreen DP"
+          curl -sf http://127.0.0.1:18080/ | grep -qi "Fullscreen DP"
+          kill $SRV || true

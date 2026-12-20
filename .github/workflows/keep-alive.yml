@@ -1,0 +1,33 @@
+name: Keep-alive (Render free tier)
+
+# Pings the deployed app's health endpoint every 10 minutes so the free
+# Render service never reaches its 15-minute idle spin-down. This is a
+# health check on OUR OWN deployment — legitimate uptime monitoring.
+#
+# Setup (one-time, ~2 minutes):
+#   Repo → Settings → Secrets and variables → Actions → Variables →
+#   New variable:  APP_URL = https://fullscreen-dp-ai.onrender.com
+# (Or just edit the fallback below.) Public repos get free Actions minutes.
+#
+# 750 Render instance-hours/month ≥ 744h needed for one always-on service.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping health endpoint
+        shell: bash
+        run: |
+          BASE="${{ vars.APP_URL }}"
+          if [ -z "$BASE" ]; then BASE="https://fullscreen-dp-ai.onrender.com"; fi
+          URL="${BASE%/}/api/healthz"
+          echo "Pinging $URL"
+          # Retry once: a sleeping free service needs ~1 min to wake.
+          curl -sS --max-time 75 --retry 1 --retry-delay 20 --retry-all-errors "$URL" || true
+          echo "keep-alive ping done"

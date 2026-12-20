@@ -10,6 +10,7 @@ import pinoHttp from "pino-http";
 import { logger } from "./lib/logger.js";
 import { setupPassport } from "./lib/passport.js";
 import { initDb } from "./lib/db.js";
+import { isDemoMode } from "./lib/demo.js";
 import apiRouter, { setSocketIO } from "./routes/api.js";
 import authRouter from "./routes/auth.js";
 import healthRouter from "./routes/health.js";
@@ -32,8 +33,14 @@ process.on("uncaughtException", (err) => {
 const app: Express = express();
 const httpServer = createServer(app);
 
+// Behind Render / proxy: needed for secure cookies + correct proto
+app.set("trust proxy", 1);
+
+const APP_URL = process.env["APP_URL"] || "";
+const isHttps = APP_URL.startsWith("https://");
+
 const io = new SocketIOServer(httpServer, {
-  cors: { origin: "*" },
+  cors: { origin: APP_URL || "*" },
   path: "/api/socket.io",
 });
 
@@ -60,29 +67,44 @@ app.use(
   })
 );
 
-app.use(cors());
+// Same-origin app (frontend + API + Socket.io on one origin) — CORS only
+// matters for embedded/cross-origin API use. Default: reflect APP_URL.
+app.use(cors({ origin: APP_URL || "*", credentials: true }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 const sessionSecret = process.env["SESSION_SECRET"] || "fallback-secret-change-me";
+if (!process.env["SESSION_SECRET"]) {
+  logger.warn("SESSION_SECRET not set — using dev fallback secret. Set it in production!");
+}
 app.use(
   session({
     secret: sessionSecret,
     resave: false,
     saveUninitialized: false,
-    cookie: { secure: false, maxAge: 7 * 24 * 60 * 60 * 1000 },
+    cookie: {
+      secure: isHttps,
+      httpOnly: true,
+      sameSite: "lax",
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    },
   })
 );
 
 app.use(passport.initialize());
 app.use(passport.session());
 
-// Static files (public folder)
+// Static files (public folder). index:false so "/" falls through to the
+// requireAuth route below instead of being served unauthenticated.
 const publicDir = path.join(__dirname, "..", "public");
-app.use(express.static(publicDir));
+app.use(express.static(publicDir, { index: false }));
 
 // Auth middleware
 function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  if (isDemoMode()) {
+    next();
+    return;
+  }
   if (!req.user) {
     res.redirect("/login.html");
     return;

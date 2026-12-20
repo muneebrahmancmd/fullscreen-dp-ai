@@ -57,9 +57,8 @@ artifacts/api-server/db.json
 
 
 
-artifacts/api-server/public/verify.html
-artifacts/fullscreen-dp/public/verify.html
-artifacts/api-server/src/lib/email.ts
+# NOTE: verify.html and src/lib/email.ts are REQUIRED source files and
+# must stay tracked — a fresh clone previously failed to build without them.
 
 
 

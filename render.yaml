@@ -1,19 +1,38 @@
+# Render Blueprint — Fullscreen DP AI (single Docker web service)
+# Deploy: https://render.com → New → Blueprint → pick this repo.
+# Free plan: $0, no card. 512 MB RAM, sleeps after 15 min idle — the
+# keep-alive workflow (.github/workflows/keep-alive.yml) pings
+# /api/healthz every 10 minutes so it stays awake 24/7 within the
+# 750 instance-hours/month allowance (744h max needed for one service).
+# See docs/DEPLOY.md for the full $0 breakdown and fallbacks.
 services:
   - type: web
     name: fullscreen-dp-ai
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/healthz
     envVars:
       - key: NODE_ENV
         value: production
-      - key: MASTER_ACCESS_CODE
-        value: muneebrahman56
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=384
       - key: SESSION_SECRET
         generateValue: true
+      # Paste your Google OAuth values (https://console.cloud.google.com/apis/credentials)
+      # Redirect URI to register: https://fullscreen-dp-ai.onrender.com/api/auth/google/callback
+      - key: APP_URL
+        sync: false
       - key: GOOGLE_CLIENT_ID
         sync: false
       - key: GOOGLE_CLIENT_SECRET
         sync: false
-      - key: APP_URL
+      # Access code users can redeem on /verify.html (never commit a real value)
+      - key: MASTER_ACCESS_CODE
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      # Public live demo without Google login: set to "true" on a demo
+      # instance only. Leave unset/false for a private instance.
+      - key: DEMO_MODE
         sync: false

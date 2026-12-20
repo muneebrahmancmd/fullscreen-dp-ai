@@ -428,6 +428,34 @@
       transition: border-color 0.2s, color 0.2s;
     }
     .again-btn:hover { border-color: rgba(255,255,255,0.4); color: #fff; }
+
+    /* ===== Share / viral loop ===== */
+    .share-card {
+      margin-top: 1.5rem; width: 100%; max-width: 340px;
+      border: 0.5px solid rgba(255,255,255,0.14); border-radius: 14px;
+      padding: 1rem 1.1rem; display: flex; flex-direction: column; gap: 0.6rem;
+      align-items: center; background: rgba(255,255,255,0.03);
+    }
+    .share-title { font-weight: 800; font-size: 0.95rem; letter-spacing: -0.01em; }
+    .share-sub { font-family: 'DM Mono', monospace; font-size: 0.68rem; color: rgba(255,255,255,0.45); text-align: center; line-height: 1.5; }
+    .share-btns { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: center; }
+    .share-btn {
+      font-family: 'DM Mono', monospace; font-size: 0.72rem; text-decoration: none;
+      border-radius: 999px; padding: 0.5rem 0.9rem; border: 0.5px solid rgba(255,255,255,0.2);
+      color: #fff; transition: opacity 0.2s;
+    }
+    .share-btn:hover { opacity: 0.8; }
+    .share-btn.wa { background: #1faa53; border-color: #1faa53; color: #04150a; font-weight: 700; }
+    .share-btn.star { background: #fff; border-color: #fff; color: #111; font-weight: 700; }
+    .share-count { font-family: 'DM Mono', monospace; font-size: 0.65rem; color: rgba(255,255,255,0.35); }
+    .demo-banner {
+      width: 100%; max-width: 380px; border: 0.5px solid rgba(255,199,64,0.45);
+      background: rgba(255,199,64,0.08); color: #ffd75e; border-radius: 10px;
+      font-family: 'DM Mono', monospace; font-size: 0.68rem; line-height: 1.5;
+      padding: 0.6rem 0.8rem; margin-bottom: 0.75rem; text-align: center;
+    }
+    .gh-line { font-family: 'DM Mono', monospace; font-size: 0.68rem; color: rgba(255,255,255,0.4); margin-top: 1rem; text-align: center; }
+    .gh-line a { color: rgba(255,255,255,0.75); }
   </style>
 </head>
 <body>
@@ -445,6 +473,8 @@
       </svg>
     </a>
   </div>
+
+  <div class="demo-banner" id="demoBanner" style="display:none">Demo mode — Google login isn't configured on this deployment.<br/>The WhatsApp fullscreen-DP flow below is fully live. Try it!</div>
 
   <!-- Screen 1: Landing -->
   <div class="screen active" id="screenLanding">
@@ -483,6 +513,7 @@
         </div>
       </div>
       <button class="start-btn" id="startBtn">Start Process</button>
+      <p class="gh-line">Free &amp; open source (MIT) · <a href="https://github.com/muneebrahmancmd/fullscreen-dp-ai" target="_blank" rel="noopener">★ Star on GitHub</a></p>
     </div>
 
     <p class="footer-txt">Powered by Muneeb Rehman</p>
@@ -541,6 +572,16 @@
     <h2 class="success-title">Profile Updated</h2>
     <p class="success-sub">Your fullscreen DP is now live on WhatsApp</p>
     <img class="success-img" id="successImg" src="" alt="Your DP" />
+    <div class="share-card">
+      <div class="share-title">Made with Fullscreen DP AI</div>
+      <p class="share-sub">Love your new fullscreen DP? Share it — 5 seconds, helps others find this free tool.</p>
+      <div class="share-btns">
+        <a class="share-btn wa" id="shareWa" href="#" target="_blank" rel="noopener">Share on WhatsApp</a>
+        <a class="share-btn" id="shareX" href="#" target="_blank" rel="noopener">Post on X</a>
+        <a class="share-btn star" href="https://github.com/muneebrahmancmd/fullscreen-dp-ai" target="_blank" rel="noopener">★ Star on GitHub</a>
+      </div>
+      <p class="share-count" id="dpCount"></p>
+    </div>
     <button class="again-btn" onclick="restart()">↩ Start Again</button>
   </div>
 
@@ -558,10 +599,44 @@
     const socket = io({ path: '/api/socket.io' });
     socket.on('connect', () => { socketId = socket.id; });
 
+    // Referral capture (first-touch): ?ref=username is remembered and
+    // baked into this user's share links, so "Made with" posts carry credit.
+    try {
+      const refParam = new URLSearchParams(location.search).get('ref');
+      if (refParam && !localStorage.getItem('fdp_ref')) {
+        localStorage.setItem('fdp_ref', refParam.slice(0, 60));
+      }
+    } catch { /* private mode — ignore */ }
+
+    function referralUrl() {
+      let ref = 'fullscreen-dp-ai';
+      try { ref = localStorage.getItem('fdp_ref') || ref; } catch { /* ignore */ }
+      return location.origin + '/?ref=' + encodeURIComponent(ref);
+    }
+
+    function wireShareButtons() {
+      const url = referralUrl();
+      const text = 'I just set my WhatsApp DP in fullscreen — no crop, no black bars. Made with Fullscreen DP AI (free):';
+      document.getElementById('shareWa').href =
+        'https://wa.me/?text=' + encodeURIComponent(text + ' ' + url);
+      document.getElementById('shareX').href =
+        'https://twitter.com/intent/tweet?text=' + encodeURIComponent(text + ' ' + url);
+      let count = 0;
+      try {
+        count = Number(localStorage.getItem('fdp_dp_count') || '0') + 1;
+        localStorage.setItem('fdp_dp_count', String(count));
+      } catch { /* ignore */ }
+      if (count > 0) {
+        document.getElementById('dpCount').textContent =
+          'Fullscreen DPs set on this device: ' + count;
+      }
+    }
+
     // Load user info
     fetch('/api/me')
       .then(r => { if (!r.ok) window.location.href = '/login.html'; return r.json(); })
       .then(user => {
+        if (user.demo) document.getElementById('demoBanner').style.display = 'block';
         document.getElementById('userName').textContent = user.name || user.email || '';
         const avatar = document.getElementById('userAvatar');
         if (user.picture) { avatar.src = user.picture; avatar.style.display = 'block'; }
