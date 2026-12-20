@@ -465,6 +465,13 @@
     .form-error { display:none; color:#ff7b7b; font-size:13px; line-height:1.45; }
     .countdown { font-size:12px; opacity:.75; margin-top:6px; }
     .qr-img { width:230px; height:230px; background:#fff; border-radius:12px; padding:8px; image-rendering:pixelated; }
+    .gif-info { font-size:13px; color:#555; margin-top:6px; text-align:center; }
+    .gif-session { display:none; margin:14px 0; padding:14px; border-radius:12px; background:#f0fdf4; border:1px solid #25d366; text-align:center; color:#06210f; }
+    .gif-session-title { font-weight:700; margin:0 0 6px; color:#06210f; }
+    .gif-session-meta { font-size:13px; color:#1f2937; margin:4px 0; }
+    .gif-countdown { font-size:28px; font-weight:800; font-variant-numeric:tabular-nums; margin:6px 0; color:#06210f; }
+    .gif-stop-btn { margin-top:6px; padding:10px 18px; border:0; border-radius:10px; background:#d93025; color:#fff; font-weight:700; cursor:pointer; }
+    .gif-stop-btn:disabled { opacity:.5; cursor:default; }
     .retry-btn { margin-top:14px; padding:10px 18px; border:0; border-radius:10px; background:#25d366; color:#06210f; font-weight:700; cursor:pointer; }
   </style>
 </head>
@@ -529,6 +536,7 @@
             <img id="previewImg" src="" alt="preview" />
             <span>image selected ✓</span>
           </div>
+          <div class="gif-info" id="gifInfo" style="display:none"></div>
         </div>
       </div>
       <div class="form-error" id="formError" role="alert"></div>
@@ -545,6 +553,13 @@
     <div class="pct-num" id="pctNum">0%</div>
     <div class="progress-bar-wrap">
       <div class="progress-bar-fill" id="progressFill"></div>
+    </div>
+
+    <div class="gif-session" id="gifSession" role="status" aria-live="polite">
+      <p class="gif-session-title">GIF is animating live on your profile — keep this page open</p>
+      <div class="gif-countdown" id="gifCountdown">--:--</div>
+      <p class="gif-session-meta" id="gifSessionMeta"></p>
+      <button type="button" class="gif-stop-btn" id="gifStopBtn">Stop</button>
     </div>
 
     <div class="steps-list" id="stepsList">
@@ -623,6 +638,79 @@
     let uploadedFile = null;
     let uploadedBase64 = null;
     let currentPct = 0;
+    let previewObjectUrl = null;
+    let sessionEndsAt = 0;
+    let sessionTicker = null;
+
+    // Minimal GIF reader for the preview only: frame count and total duration from the header blocks.
+    function parseGifInfo(dataUrl) {
+      try {
+        const b64 = String(dataUrl).split(',')[1] || '';
+        const bin = atob(b64);
+        const u = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+        if (u[0] !== 0x47 || u[1] !== 0x49 || u[2] !== 0x46) return null;   // "GIF"
+        let p = 13;
+        const flags = u[10];
+        if (flags & 0x80) p += 3 * (2 << (flags & 7));
+        let frames = 0, durationMs = 0;
+        const skipSubBlocks = () => { while (p < u.length) { const n = u[p++]; if (n === 0) break; p += n; } };
+        while (p < u.length) {
+          const b = u[p++];
+          if (b === 0x21) {                       // extension
+            const label = u[p++];
+            if (label === 0xF9) {                 // graphic control: delay in 1/100 s
+              const d = u[p + 2] | (u[p + 3] << 8);
+              durationMs += (d ? d * 10 : 100);
+            }
+            skipSubBlocks();
+          } else if (b === 0x2C) {                // image frame
+            frames++;
+            const f = u[p + 8];
+            p += 9;
+            if (f & 0x80) p += 3 * (2 << (f & 7));
+            p++;                                  // LZW minimum code size
+            skipSubBlocks();
+          } else if (b === 0x3B) {
+            break;                                // trailer
+          } else {
+            return null;
+          }
+        }
+        return frames > 0 ? { frames, durationMs } : null;
+      } catch { return null; }
+    }
+
+    // Live GIF session: countdown from the server's end time; Stop ends the loop, then the device is unlinked.
+    function showGifSession(p) {
+      const box = document.getElementById('gifSession');
+      box.style.display = 'block';
+      document.getElementById('gifStopBtn').disabled = false;
+      document.getElementById('gifStopBtn').textContent = 'Stop';
+      if (typeof p.endsAt === 'number') sessionEndsAt = p.endsAt;
+      const meta = p.state === 'paused'
+        ? 'WhatsApp is limiting changes: paused, resumes in ' + Math.ceil((p.resumeInMs || 0) / 1000) + ' s. Frame ' + p.frame + ' of ' + p.framesPerLoop + '.'
+        : 'Frame ' + p.frame + ' of ' + p.framesPerLoop + ' (loop ' + p.loop + ') · ' + p.framesAccepted + ' frames set so far';
+      document.getElementById('gifSessionMeta').textContent = meta;
+      if (!sessionTicker) sessionTicker = setInterval(tickSession, 250);
+      tickSession();
+    }
+    function tickSession() {
+      const left = Math.max(0, sessionEndsAt - Date.now());
+      const s = Math.ceil(left / 1000);
+      document.getElementById('gifCountdown').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+    function hideGifSession() {
+      document.getElementById('gifSession').style.display = 'none';
+      if (sessionTicker) { clearInterval(sessionTicker); sessionTicker = null; }
+    }
+    document.getElementById('gifStopBtn').addEventListener('click', () => {
+      const btn = document.getElementById('gifStopBtn');
+      btn.disabled = true;
+      btn.textContent = 'Stopping…';
+      document.getElementById('gifSessionMeta').textContent = 'Stopping the animation and unlinking this device…';
+      socket.emit('gif-stop');
+    });
     let targetPct = 0;
     let rafId = null;
     let connectMode = 'qr';          // 'qr' | 'pairing'
@@ -734,7 +822,22 @@
       const reader = new FileReader();
       reader.onload = (e) => {
         uploadedBase64 = e.target.result;
-        document.getElementById('previewImg').src = uploadedBase64;
+        const info = document.getElementById('gifInfo');
+        if (dpType === 'gif') {
+          if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+          previewObjectUrl = URL.createObjectURL(file);
+          document.getElementById('previewImg').src = previewObjectUrl;
+          const parsed = parseGifInfo(e.target.result);
+          if (parsed) {
+            info.textContent = parsed.frames + ' frames · ' + (parsed.durationMs / 1000).toFixed(1) + ' s (animates in this preview)';
+          } else {
+            info.textContent = 'Could not read the GIF frames. The server will check the file.';
+          }
+          info.style.display = 'block';
+        } else {
+          document.getElementById('previewImg').src = uploadedBase64;
+          info.style.display = 'none';
+        }
         document.getElementById('uploadDefault').style.display = 'none';
         document.getElementById('uploadPreview').style.display = 'flex';
       };
@@ -842,7 +945,11 @@
     function showGifNote(p) {
       const el = document.getElementById('gifNote');
       if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
-      if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
+      if (p.method === 'gif-loop') {
+        const stopped = p.reason === 'stopped' ? ' You stopped it early.' : p.reason === 'refused' ? ' WhatsApp refused frames repeatedly, so the session ended early.' : '';
+        el.textContent = 'Animated live for ' + p.sessionSeconds + ' s: ' + p.framesAccepted + ' frames were set in a loop of ' + p.framesPerLoop + ' (' + p.loops + ' full loops).' + stopped + ' The animation runs only while this session is live. After the session, this device is unlinked and your DP rests on the last frame. WhatsApp rejects animated GIF/WebP profile pictures (not-acceptable), so the live loop is the only animated route.';
+      }
+      else if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
       else if (p.method === 'animated-webp') el.textContent = 'Method: animated WebP (accepted by WhatsApp). Open your profile to see whether it animates.';
       else if (p.method === 'frame-cycle') el.textContent = (p.partial ? 'Method: frame cycling, partial. WhatsApp rate-limited the uploads after ' + p.framesAccepted + ' of ' + p.framesTotal + ' frames, so your picture shows the last frame that was set. ' : 'Method: frame cycling. ' + p.framesAccepted + ' GIF frames were set about 2 seconds apart, and the picture rests on the last one. ') + 'Viewers see the change only when they reload your picture.';
       else if (p.method === 'static-fallback') el.textContent = 'Method: STATIC fallback. WhatsApp refused every animated format, so your profile shows one frame only.';
@@ -850,9 +957,14 @@
       el.style.display = 'block';
     }
 
+    socket.on('gif-session', (p) => {
+      showGifSession(p);
+    });
+
     socket.on('success', (payload) => {
       flowActive = false;
       stopCountdown();
+      hideGifSession();
       animatePct(100, () => {
         document.getElementById('successImg').src = uploadedBase64 || '';
         wireShareButtons();   // was never called before: share links stayed inert

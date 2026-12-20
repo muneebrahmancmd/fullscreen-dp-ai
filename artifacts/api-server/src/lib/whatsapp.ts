@@ -8,7 +8,13 @@ import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
-import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, FRAME_CYCLE_SIZE, FRAME_CYCLE_INTERVAL_MS, RATE_LIMIT_BACKOFF_MS, GIF_UPLOAD_TIMEOUT_MS, GIF_LADDER_BUDGET_MS, GIF_MAX_BYTES, type GifDpResult } from "./gif-dp.js";
+import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, FRAME_CYCLE_SIZE, RATE_LIMIT_BACKOFF_MS, RATE_LIMIT_PAUSE_MS, LOOP_INTERVAL_START_MS, LOOP_INTERVAL_MAX_MS, LOOP_INTERVAL_STEP_MS, LOOP_MAX_CONSECUTIVE_REFUSALS, GIF_SESSION_MS, GIF_SESSION_MAX_MS, GIF_LOOP_FRAMES, GIF_UPLOAD_TIMEOUT_MS, type GifDpResult } from "./gif-dp.js";
+
+/** Live GIF sessions by socket id. The Stop button (socket "gif-stop") ends the loop, then the device is unlinked. */
+const gifSessions = new Map<string, { stop(): void }>();
+export function stopGifSession(socketId: string): void {
+  gifSessions.get(socketId)?.stop();
+}
 
 /**
  * WhatsApp linking over the WhatsApp Multi-Device WebSocket protocol (Baileys). No browser.
@@ -168,6 +174,12 @@ export interface LinkAttemptOptions {
   gifUploadTimeoutMs?: number;
   gifLadderBudgetMs?: number;
   rateLimitBackoffMs?: number;
+  rateLimitPauseMs?: number;
+  gifSessionMs?: number;
+  gifSessionMaxMs?: number;
+  loopIntervalMs?: number;
+  /** Clock for the session timer (tests use a fake one). */
+  now?: () => number;
   /** Injectable check of what WhatsApp stored (tests stub it). */
   verifyStoredPicture?: (sock: LinkSocket, jid: string) => Promise<StoredDpInfo>;
   /** Fresh per attempt: DATA_DIR/baileys_auth/session-<socketId>. */
@@ -425,44 +437,44 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
   /**
-   * GIF mode (live-tested route order, 2026-12-20):
-   *   gif 360×640, webp 540×960 / 360×640 and frame cycling 1080×1920 are all refused by WhatsApp
-   *   (not-acceptable), so they are skipped here and the ladder starts at the route that was
-   *   accepted live: frame cycling at 405×720.
-   *   1. frame cycling, 405×720, up to 4 frames sampled evenly from the GIF, ≥2 s apart, then stop.
-   *      - rate-overlimit after ≥1 accepted frame = stop, success (partial), reported as such.
-   *      - rate-overlimit with 0 accepted = back off once (10 s), then static fallback.
-   *   2. static fallback: one frame, 405×720 JPEG. Reported as static, never silent.
-   * Limits: 15 s per upload, 90 s for the whole ladder. Cancel or a closed socket stops everything at once.
-   * Every IQ is logged with method, size, bytes, timestamp, elapsed time and WhatsApp's response.
+   * GIF mode, live loop (routes refused by WhatsApp live on 2026-12-20: animated GIF, animated WebP
+   * and 1080×1920 frames, all "not-acceptable", so they are skipped and logged here).
+   *  - Start: frame 1 of N (405×720 JPEG) must be accepted. Rate-overlimit: one 20 s pause, then one retry.
+   *  - Session: the N sampled frames (N ≤ 10, evenly spread over the GIF) are set in order and loop,
+   *    one every `interval` ms (2750 ms to start; +250 ms after each rate limit, max 4000 ms).
+   *    Rate-overlimit: pause 20 s and resume on the same frame. Three refusals in a row end the session.
+   *  - End: 150 s default (600 s max), the Stop button, cancel, or a closed socket. Success is emitted,
+   *    then the device is unlinked. A cancelled or closed session is never reported as success.
+   * Hard limits: 15 s per upload. Once the socket is closed or cancelled, nothing else is sent.
    */
+  const startAt = Date.now();
   const runGifLadder = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
     const uploadTimeoutMs = o.gifUploadTimeoutMs ?? GIF_UPLOAD_TIMEOUT_MS;
-    const ladderBudgetMs = o.gifLadderBudgetMs ?? GIF_LADDER_BUDGET_MS;
     const backoffMs = o.rateLimitBackoffMs ?? RATE_LIMIT_BACKOFF_MS;
-    const ladderStart = Date.now();
-    const elapsed = () => Date.now() - ladderStart;
-    log("gif dp: starting ladder", { frames: gif.frames, sourceFrames: gif.sourceFrames, durationMs: gif.durationMs, bytes: gif.gif.length });
-    log("gif dp: routes skipped (refused by WhatsApp live, 2026-12-20)", { gif: "not-acceptable", "animated-webp": "not-acceptable", "frame-cycle-1080x1920": "not-acceptable" });
+    const pauseMs = o.rateLimitPauseMs ?? RATE_LIMIT_PAUSE_MS;
+    const sessionMs = Math.min(o.gifSessionMs ?? GIF_SESSION_MS, o.gifSessionMaxMs ?? GIF_SESSION_MAX_MS);
+    const clock = o.now ?? (() => Date.now());
+    const W = FRAME_CYCLE_SIZE.width;
+    const H = FRAME_CYCLE_SIZE.height;
+    log("gif dp: routes skipped (refused by WhatsApp live, 2026-12-20)", { gif: "not-acceptable", "animated-webp": "not-acceptable", "frame-1080x1920": "not-acceptable" });
 
     class StopLadder extends Error {
       name = "GifLadderStopped";
     }
-    /** Cancelled, or the socket is gone: no more uploads, no fallback. */
+    let stopRequested = false;
     const stopped = () => settled || terminating || socketClosed;
-    const overBudget = () => elapsed() > ladderBudgetMs;
     const progress = (percent: number, message: string) => {
-      emit("progress", { percent, message, elapsedMs: elapsed() });
-      emit("status", { message, elapsedMs: elapsed() });
+      emit("progress", { percent, message, elapsedMs: clock() - startAt });
+      emit("status", { message, elapsedMs: clock() - startAt });
       log("gif progress", { percent, message });
     };
 
     type Upload = "accepted" | "refused" | "rate-limited" | "timeout" | "error";
     /** One profile-picture IQ. Refused and rate-limited are final for that attempt (never retried in a loop). */
-    const upload = async (image: Buffer, meta: { method: string; format: string; width: number; height: number; frame?: number; frames: number }): Promise<{ result: Upload; response: string | null }> => {
+    const upload = async (image: Buffer, meta: Record<string, unknown>): Promise<{ result: Upload; response: string | null }> => {
       if (!sock.query) throw new Error("socket cannot send the profile IQ");
       for (let i = 1; i <= 3; i++) {
-        if (stopped()) throw new StopLadder();
+        if (stopped() || stopRequested) throw new StopLadder();
         const t0 = Date.now();
         try {
           await withTimeout(
@@ -483,7 +495,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
           const msg = String(err instanceof Error ? err.message : err).slice(0, 160);
           const result: Upload = /not-acceptable/.test(msg) ? "refused" : /rate-overlimit|overlimit/i.test(msg) ? "rate-limited" : /timed out/.test(msg) ? "timeout" : "error";
           log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result, whatsappResponse: msg });
-          if (result === "refused" || result === "rate-limited" || result === "timeout") return { result, response: msg };
+          if (result !== "error") return { result, response: msg };
           if (/Connection Closed|closed/i.test(msg)) throw new StopLadder();
           if (i < 3) await sleep(1200 * i);
         }
@@ -491,114 +503,149 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       return { result: "error", response: null };
     };
 
-    let winner: "frame-cycle" | "static-fallback" | null = null;
-    let framesAccepted = 0;
-    let framesTotal = 0;
-    let rateLimitedAtZero = false;
-    let stopReason: string | null = null;
+    /** Wait in 1 s steps so Stop, cancel and the session end are noticed quickly. */
+    const waitFor = async (ms: number, sessionEnd: number) => {
+      for (let left = ms; left > 0; left -= 1000) {
+        if (stopRequested || stopped() || clock() >= sessionEnd) return;
+        await sleep(Math.min(1000, left, Math.max(1, sessionEnd - clock())));
+      }
+    };
+
+    // Sample the frames once. N ≤ 10, evenly spread over the GIF, 405×720.
+    const indices = sampledIndices(gif.keep, GIF_LOOP_FRAMES);
+    const N = indices.length;
+    const frames = await extractSampledFrames(gif.source, indices, W, H);
+    log("gif dp: loop plan", { sampledPages: indices, framesPerLoop: N, width: W, height: H, sessionMs, startIntervalMs: o.loopIntervalMs ?? LOOP_INTERVAL_START_MS, rateLimitPauseMs: pauseMs });
+
+    // Phase A: the first frame must be accepted before the session can start.
+    progress(65, `Starting the animation: sending frame 1 of ${N} (${W}×${H})…`);
+    let first = await upload(frames[0]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: 1, of: N, loop: 1 });
+    if (first.result === "rate-limited") {
+      progress(68, `WhatsApp is rate-limiting profile changes: pausing ${Math.round(backoffMs / 1000)} s, then trying again…`);
+      log("rate-overlimit before the first frame: one backoff", { pauseMs: backoffMs });
+      await waitFor(backoffMs, Number.POSITIVE_INFINITY);
+      if (stopped()) throw new StopLadder();
+      first = await upload(frames[0]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: 1, of: N, loop: 1, retry: true });
+    }
+    if (first.result !== "accepted") {
+      log("DP failed: first frame not accepted", { result: first.result, whatsappResponse: first.response });
+      await unlink(sock, "gif_failed");
+      throw new WaFlowError(
+        "profile_failed",
+        first.result === "rate-limited"
+          ? "WhatsApp is limiting profile-picture changes right now. Wait a few minutes, then try again"
+          : "WhatsApp did not accept the first frame of your GIF. Try again, or use a smaller GIF",
+      );
+    }
+    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", frame: 1, of: N });
+
+    // Phase B: the live loop.
+    const sessionStart = clock();
+    const sessionEnd = sessionStart + sessionMs;
+    let interval = o.loopIntervalMs ?? LOOP_INTERVAL_START_MS;
+    let accepted = 1;
+    let refused = 0;
+    let rateLimits = 0;
+    let consecutiveRefusals = 0;
+    let idxPos = 1; // next position in the loop (frame 1 is already set)
+    let reason: "time-limit" | "stopped" | "cancelled" | "disconnected" | "refused" = "time-limit";
+    const sessionEvent = (state: string, extra: Record<string, unknown> = {}) =>
+      emit("gif-session", { state, endsAt: Date.now() + Math.max(0, sessionEnd - clock()), sessionMs, framesAccepted: accepted, framesPerLoop: N, intervalMs: interval, rateLimits, refused, ...extra });
+
+    gifSessions.set(o.socketId, { stop: () => { stopRequested = true; } });
+    sessionEvent("live", { frame: 1, loop: 1 });
+    log("gif session live", { sessionMs, framesPerLoop: N, intervalMs: interval });
 
     try {
-      // 1. frame cycling at 405×720 (4 frames max, evenly sampled)
-      const indices = sampledIndices(gif.keep, 4);
-      framesTotal = indices.length;
-      progress(65, `Trying frame cycling: ${framesTotal} frames at ${FRAME_CYCLE_SIZE.width}×${FRAME_CYCLE_SIZE.height}…`);
-      const frames = await extractSampledFrames(gif.source, indices, FRAME_CYCLE_SIZE.width, FRAME_CYCLE_SIZE.height);
-      for (let i = 0; i < frames.length; i++) {
-        if (i > 0) {
-          await sleep(FRAME_CYCLE_INTERVAL_MS);
-          if (stopped()) throw new StopLadder();
+      for (;;) {
+        await waitFor(interval, sessionEnd);
+        if (stopRequested) { reason = "stopped"; break; }
+        if (stopped()) { reason = settled || terminating ? "cancelled" : "disconnected"; break; }
+        if (clock() >= sessionEnd) { reason = "time-limit"; break; }
+
+        const pos = idxPos % N;
+        const loop = Math.floor(idxPos / N) + 1;
+        const leftMs = Math.max(0, sessionEnd - clock());
+        progress(Math.min(95, 70 + Math.round(25 * (1 - leftMs / sessionMs))), `Animating live: frame ${pos + 1} of ${N} (loop ${loop}) · ${Math.ceil(leftMs / 1000)} s left`);
+        sessionEvent("live", { frame: pos + 1, loop });
+
+        const r = await upload(frames[pos]!, { method: "gif-loop", format: "jpeg", width: W, height: H, frame: pos + 1, of: N, loop });
+        if (r.result === "accepted") {
+          accepted++;
+          consecutiveRefusals = 0;
+          idxPos++;
+        } else if (r.result === "rate-limited") {
+          rateLimits++;
+          interval = Math.min(LOOP_INTERVAL_MAX_MS, interval + LOOP_INTERVAL_STEP_MS);
+          log("rate-overlimit: pausing the loop, then resuming on the same frame", { pauseMs, intervalMs: interval, frame: pos + 1, loop, ts: new Date().toISOString() });
+          for (let left = pauseMs; left > 0; left -= 1000) {
+            if (stopRequested || stopped() || clock() >= sessionEnd) break;
+            sessionEvent("paused", { frame: pos + 1, loop, resumeInMs: left });
+            await sleep(Math.min(1000, left));
+          }
+        } else {
+          refused++;
+          consecutiveRefusals++;
+          idxPos++;
+          if (consecutiveRefusals >= LOOP_MAX_CONSECUTIVE_REFUSALS) { reason = "refused"; break; }
         }
-        if (overBudget()) { stopReason = "ladder time budget reached"; break; }
-        progress(65 + 5 * (i + 1), `Frame cycling: setting frame ${i + 1} of ${frames.length}…`);
-        const r = await upload(frames[i]!, { method: "frame-cycle", format: "jpeg", width: FRAME_CYCLE_SIZE.width, height: FRAME_CYCLE_SIZE.height, frame: i + 1, frames: frames.length });
-        if (r.result === "accepted") { framesAccepted++; continue; }
-        if (r.result === "rate-limited") {
-          if (framesAccepted === 0) rateLimitedAtZero = true;
-          stopReason = `WhatsApp rate limit at frame ${i + 1}`;
-          break;
-        }
-        stopReason = `frame ${i + 1} ${r.result}`;
-        break;
-      }
-      if (framesAccepted > 0) {
-        winner = "frame-cycle";
-        log("frame-cycle stopped", { framesAccepted, framesTotal, reason: stopReason ?? "all frames accepted" });
       }
     } catch (err) {
-      if (err instanceof StopLadder) throw err;
-      log("DP route error", { method: "frame-cycle", err: String(err).slice(0, 160) });
+      if (!(err instanceof StopLadder)) throw err;
+      reason = settled || terminating ? "cancelled" : "disconnected";
+    } finally {
+      gifSessions.delete(o.socketId);
     }
 
-    // Rate limit with nothing accepted: back off once before the static frame.
-    if (!winner && rateLimitedAtZero) {
-      progress(80, `WhatsApp rate limit: waiting ${Math.round(backoffMs / 1000)} s before one more try…`);
-      await sleep(backoffMs);
-      if (stopped()) throw new StopLadder();
+    const sessionSeconds = Math.round((clock() - sessionStart) / 1000);
+    const loops = Math.floor(idxPos / N);
+    log("gif session ended", { reason, framesAccepted: accepted, framesRefused: refused, rateLimits, loops, sessionSeconds, ts: new Date().toISOString() });
+
+    if (reason === "cancelled") {
+      log("gif session cancelled: the cancel path unlinks the device; no success is reported");
+      return;
+    }
+    if (reason === "disconnected") {
+      throw new WaFlowError("disconnected", "connection closed during the GIF session");
     }
 
-    // 2. static fallback: one frame, 405×720 JPEG
-    if (!winner) {
-      if (stopped()) throw new StopLadder();
-      progress(88, "Trying static fallback: one frame…");
-      try {
-        const [frame0] = await extractSampledFrames(gif.source, [0], FRAME_CYCLE_SIZE.width, FRAME_CYCLE_SIZE.height);
-        const r = await upload(frame0!, { method: "static-fallback", format: "jpeg", width: FRAME_CYCLE_SIZE.width, height: FRAME_CYCLE_SIZE.height, frames: 1 });
-        if (r.result === "accepted") {
-          winner = "static-fallback";
-          framesAccepted = 1;
-          framesTotal = 1;
-        }
-      } catch (err) {
-        if (err instanceof StopLadder) throw err;
-        log("DP route error", { method: "static-fallback", err: String(err).slice(0, 160) });
-      }
-    }
-
-    if (!winner) {
-      log("DP failed: every route was refused, rate-limited or timed out", { elapsedMs: elapsed() });
-      await unlink(sock, "gif_failed");
-      throw new WaFlowError("profile_failed", "WhatsApp did not accept any GIF-based picture (frame cycling or static frame)");
-    }
-
-    // Finalize: picture is set. Show the result first, then unlink.
-    emit("step", { index: 4, status: "done" });
-    progress(90, "Finalizing: checking the picture and unlinking this device…");
-    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: winner, framesAccepted, framesTotal, partial: framesAccepted < framesTotal });
-
+    // Success: show the result first, then unlink.
+    progress(90, "Session ended: checking the picture and unlinking this device…");
     await sleep(3000);
     const stored = await (o.verifyStoredPicture ?? verifyStoredPicture)(sock, jid).catch(() => ({ animated: null, format: "unknown" as const, frames: 0 }));
-    log("gif dp: stored picture check", { method: winner, animated: stored.animated, format: stored.format, frames: stored.frames });
-
-    const partial = winner === "frame-cycle" && framesAccepted < framesTotal;
-    const label = winner === "frame-cycle" ? `frame cycling (${framesAccepted} of ${framesTotal} frames)` : "static fallback (one frame)";
+    log("gif dp: stored picture check", { animated: stored.animated, format: stored.format, frames: stored.frames });
+    emit("step", { index: 4, status: "done" });
     emit("step", { index: 5, status: "done" });
-    progress(100, `Done: profile picture set by ${label}.`);
+    progress(100, `Done: ${accepted} frames set live. Unlinking this device.`);
     emit("success", {
       dpType: "gif",
-      method: winner,
-      methodLabel: label,
-      partial,
-      framesAccepted,
-      framesTotal,
-      frames: framesAccepted,
-      static: winner === "static-fallback",
+      method: "gif-loop",
+      methodLabel: `live frame loop (${N} frames, looping while the session is open)`,
+      animatedLive: true,
+      reason,
+      framesAccepted: accepted,
+      framesRefused: refused,
+      rateLimits,
+      framesPerLoop: N,
+      loops,
+      sessionSeconds,
+      partial: reason === "refused",
+      static: false,
       animated: stored.animated,
       storedFormat: stored.format,
+      frames: accepted,
     });
-    log("success: DP set; unlinking next", { method: winner, framesAccepted, framesTotal, partial });
+    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", framesAccepted: accepted, reason, sessionSeconds });
 
-    const how =
-      winner === "frame-cycle"
-        ? `by frame cycling: ${framesAccepted} of ${framesTotal} frames${partial ? " (WhatsApp rate limit stopped the rest)" : ""}`
-        : "as a STATIC fallback: one frame only";
+    const why = reason === "stopped" ? "you stopped the animation" : reason === "refused" ? "WhatsApp refused frames repeatedly" : "the 2 1/2 minute session ended";
     try {
       await withTimeout(sock.sendMessage(jid, {
-        text: `✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set ${how}.\n\nThis device will now be unlinked automatically from WhatsApp. No manual removal needed.`,
+        text: `✅ *Fullscreen DP AI*\n\nYour profile picture animated live for ${sessionSeconds} s (${accepted} frames set, ${why}).\n\nWhatsApp keeps the last frame as your picture now. This device is now unlinked automatically. No manual removal needed.`,
       }), CONFIRM_MESSAGE_TIMEOUT_MS, "sendMessage");
     } catch {
       /* confirmation is a bonus */
     }
-    await unlink(sock, `dp_set_success_gif_${winner}`);
+    await unlink(sock, `dp_session_end_${reason}`);
     if (terminating) return;
   };
 
