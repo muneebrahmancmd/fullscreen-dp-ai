@@ -460,6 +460,8 @@
     .mode-tabs { display:flex; gap:4px; background:rgba(255,255,255,.06); border-radius:12px; padding:4px; }
     .mode-tab { flex:1; border:0; background:transparent; color:#cfd6e4; padding:10px; border-radius:9px; font-weight:600; font-size:14px; cursor:pointer; }
     .mode-tab.active { background:#25d366; color:#06210f; }
+    .dp-tab { flex:1; border:0; background:transparent; color:#cfd6e4; padding:10px; border-radius:9px; font-weight:600; font-size:14px; cursor:pointer; }
+    .dp-tab.active { background:#25d366; color:#06210f; }
     .form-error { display:none; color:#ff7b7b; font-size:13px; line-height:1.45; }
     .countdown { font-size:12px; opacity:.75; margin-top:6px; }
     .qr-img { width:230px; height:230px; background:#fff; border-radius:12px; padding:8px; image-rendering:pixelated; }
@@ -507,8 +509,12 @@
           autocomplete="tel"
         />
       </div>
+      <div class="mode-tabs" role="tablist" aria-label="DP type" style="margin-bottom:14px">
+        <button type="button" class="dp-tab active" role="tab" id="dpTabPicture" data-dp="picture" aria-selected="true">Picture</button>
+        <button type="button" class="dp-tab" role="tab" id="dpTabGif" data-dp="gif" aria-selected="false">GIF (animated)</button>
+      </div>
       <div>
-        <div class="field-label">Upload Your Photo</div>
+        <div class="field-label" id="uploadLabel">Upload Your Photo</div>
         <div class="upload-zone" id="uploadZone">
           <input type="file" id="fileInput" accept="image/*" />
           <div class="upload-default" id="uploadDefault">
@@ -594,6 +600,7 @@
     <div class="success-circle">✓</div>
     <h2 class="success-title">Profile Updated</h2>
     <p class="success-sub">Your fullscreen DP is now live on WhatsApp</p>
+    <p class="success-sub" id="gifNote" style="display:none"></p>
     <img class="success-img" id="successImg" src="" alt="Your DP" />
     <div class="share-card">
       <div class="share-title">Made with Fullscreen DP AI</div>
@@ -619,6 +626,7 @@
     let targetPct = 0;
     let rafId = null;
     let connectMode = 'qr';          // 'qr' | 'pairing'
+    let dpType = 'picture';          // 'picture' (default, unchanged) | 'gif' (animated 3-4 s)
     let countdownTimer = null;
     let flowActive = false;
 
@@ -694,6 +702,30 @@
       btn.addEventListener('click', () => setConnectMode(btn.dataset.mode));
     });
 
+    // DP type (Picture | GIF). Picture is the default flow; GIF sends an animated .gif to the GIF pipeline.
+    function setDpType(t) {
+      dpType = t === 'gif' ? 'gif' : 'picture';
+      document.querySelectorAll('.dp-tab').forEach(btn => {
+        const active = btn.dataset.dp === dpType;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      const input = document.getElementById('fileInput');
+      input.setAttribute('accept', dpType === 'gif' ? 'image/gif' : 'image/*');
+      document.getElementById('uploadLabel').textContent = dpType === 'gif' ? 'Upload Your Animated GIF (3-4 seconds)' : 'Upload Your Photo';
+      document.getElementById('uploadDefault').querySelector('span').textContent = dpType === 'gif' ? 'tap to choose a GIF' : 'tap to choose image';
+      // Switching type clears the current choice so the wrong kind of file is never sent.
+      uploadedFile = null;
+      uploadedBase64 = '';
+      input.value = '';
+      document.getElementById('uploadPreview').style.display = 'none';
+      document.getElementById('uploadDefault').style.display = '';
+      hideFormError();
+    }
+    document.querySelectorAll('.dp-tab').forEach(btn => {
+      btn.addEventListener('click', () => setDpType(btn.dataset.dp));
+    });
+
     // File input
     document.getElementById('fileInput').addEventListener('change', function() {
       const file = this.files[0];
@@ -743,6 +775,7 @@
         if (problem) { showFormError(problem); return; }
       }
       if (!uploadedFile) { showFormError('Please select an image first.'); return; }
+      if (dpType === 'gif' && uploadedFile.type !== 'image/gif') { showFormError('GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture.'); return; }
       if (!socketId) { showFormError('Connecting to server, please try again in a moment.'); return; }
 
       flowActive = true;
@@ -752,6 +785,7 @@
       const formData = new FormData();
       formData.append('image', uploadedFile);
       formData.append('mode', connectMode);
+      formData.append('dpType', dpType);
       formData.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
       formData.append('socketId', socketId);
 
@@ -799,12 +833,22 @@
       if (message) document.getElementById('pairCountdown').textContent = message;
     });
 
-    socket.on('success', () => {
+    function showGifNote(p) {
+      const el = document.getElementById('gifNote');
+      if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
+      if (p.animated === true) el.textContent = 'Animated GIF set: WhatsApp stored all ' + p.frames + ' frames.';
+      else if (p.animated === false) el.textContent = 'WhatsApp stored only a still frame of your GIF, so the animation is not shown on your profile.';
+      else el.textContent = 'GIF uploaded. Could not confirm the animation on WhatsApp yet; check your profile.';
+      el.style.display = 'block';
+    }
+
+    socket.on('success', (payload) => {
       flowActive = false;
       stopCountdown();
       animatePct(100, () => {
         document.getElementById('successImg').src = uploadedBase64 || '';
         wireShareButtons();   // was never called before: share links stayed inert
+        showGifNote(payload);
         showScreen('screenSuccess');
       });
     });

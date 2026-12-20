@@ -12,10 +12,10 @@ globalThis.require = createRequire(import.meta.url);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outdir = path.join(root, ".test-build");
-const outfile = path.join(outdir, "whatsapp.test.js");
+const suites = ["whatsapp.test", "gif-dp.test"];
 
 await build({
-  entryPoints: [path.join(root, "test", "whatsapp.test.ts")],
+  entryPoints: suites.map((n) => path.join(root, "test", `${n}.ts`)),
   outdir,
   bundle: true,
   platform: "node",
@@ -30,7 +30,9 @@ await build({
   plugins: [esbuildPluginPino({ transports: ["pino-pretty"] })],
 });
 
-execFileSync(process.execPath, ["--test", "--test-reporter=spec", outfile], {
-  cwd: root,
-  stdio: "inherit",
-});
+for (const n of suites) {
+  execFileSync(process.execPath, ["--test", "--test-reporter=spec", path.join(outdir, `${n}.js`)], {
+    cwd: root,
+    stdio: "inherit",
+  });
+}

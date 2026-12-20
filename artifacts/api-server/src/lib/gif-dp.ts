@@ -1,0 +1,134 @@
+import sharp from "sharp";
+import fs from "fs";
+
+/**
+ * GIF DP pipeline (used only when the user picks "GIF" mode; the picture pipeline is separate).
+ *
+ * Input : an animated GIF (2+ frames).
+ * Output: a 9:16 animated GIF of 3–4 s (frames trimmed to GIF_MAX_MS, every frame letterboxed
+ *         to fit 9:16 with black bars, no cropping), plus a 96×96 JPEG of the first frame
+ *         that WhatsApp uses as the preview node.
+ *
+ * Size ladder: 360×640 → 270×480 → 240×426, first one under GIF_MAX_BYTES wins.
+ * Uses sharp only (no ffmpeg / no new dependency).
+ */
+
+export const GIF_MIN_MS = 3000; // shorter than this: still processed, with a warning
+export const GIF_MAX_MS = 4000; // frames beyond this are dropped
+export const GIF_MAX_BYTES = 1_500_000; // conservative: WhatsApp's own DP size limit is not published
+const MIN_FRAME_MS = 20; // GIF delays below this are treated as 100 ms (what browsers do)
+const FALLBACK_FRAME_MS = 100;
+
+export const GIF_LADDER: ReadonlyArray<{ width: number; height: number; colours: number }> = [
+  { width: 360, height: 640, colours: 128 },
+  { width: 270, height: 480, colours: 64 },
+  { width: 240, height: 426, colours: 64 },
+];
+
+/** A message that is safe to show to the user as-is. */
+export class GifDpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GifDpError";
+  }
+}
+
+export interface GifDpResult {
+  gif: Buffer;
+  preview: Buffer;
+  width: number;
+  height: number;
+  frames: number;
+  durationMs: number;
+  sourceFrames: number;
+  sourceDurationMs: number;
+  warnings: string[];
+}
+
+/** GIF87a / GIF89a magic bytes. */
+export function isGifBuffer(buf: Buffer): boolean {
+  return buf.length >= 6 && buf.subarray(0, 3).toString("latin1") === "GIF" && (buf.subarray(3, 6).toString("latin1") === "87a" || buf.subarray(3, 6).toString("latin1") === "89a");
+}
+
+/** Clamp GIF frame delays (0–19 ms → 100 ms) so timing matches what browsers show. */
+export function normaliseDelays(raw: number[] | undefined, frameCount: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < frameCount; i++) {
+    const d = raw?.[i];
+    out.push(typeof d === "number" && d >= MIN_FRAME_MS ? d : FALLBACK_FRAME_MS);
+  }
+  return out;
+}
+
+/** How many leading frames fit into maxMs, and the resulting duration. Pure, unit-tested. */
+export function planFrames(delays: number[], maxMs: number = GIF_MAX_MS): { keep: number; totalMs: number } {
+  let total = 0;
+  let keep = 0;
+  for (const d of delays) {
+    if (total + d > maxMs) break;
+    total += d;
+    keep++;
+  }
+  // Always keep at least one frame so a single over-long frame still produces an output.
+  if (keep === 0 && delays.length > 0) return { keep: 1, totalMs: delays[0]! };
+  return { keep, totalMs: total };
+}
+
+export async function processGifDp(filePath: string): Promise<GifDpResult> {
+  const input = await fs.promises.readFile(filePath);
+  if (!isGifBuffer(input)) {
+    throw new GifDpError("GIF mode needs an animated .gif file. This file is not a GIF — switch to Picture mode for photos.");
+  }
+
+  const meta = await sharp(input, { animated: true }).metadata();
+  const sourceFrames = meta.pages ?? 1;
+  if (sourceFrames < 2) {
+    throw new GifDpError("This GIF has only one frame, so it cannot animate. Upload an animated GIF of 3–4 seconds, or use Picture mode.");
+  }
+
+  const delays = normaliseDelays(meta.delay, sourceFrames);
+  const sourceDurationMs = delays.reduce((a, b) => a + b, 0);
+  const { keep, totalMs } = planFrames(delays, GIF_MAX_MS);
+  const warnings: string[] = [];
+  if (sourceDurationMs < GIF_MIN_MS) {
+    warnings.push(`GIF is only ${(sourceDurationMs / 1000).toFixed(1)} s; target is 3–4 s.`);
+  }
+  if (keep < sourceFrames) {
+    warnings.push(`Trimmed from ${sourceFrames} frames (${(sourceDurationMs / 1000).toFixed(1)} s) to ${keep} frames (${(totalMs / 1000).toFixed(1)} s).`);
+  }
+
+  const keptDelays = delays.slice(0, keep);
+  let chosen: { gif: Buffer; width: number; height: number } | null = null;
+  let smallest = Number.POSITIVE_INFINITY;
+  for (const step of GIF_LADDER) {
+    const gif = await sharp(input, { animated: true, pages: keep })
+      .resize(step.width, step.height, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 1 } })
+      .gif({ delay: keptDelays, loop: 0, colours: step.colours, effort: 7 })
+      .toBuffer();
+    smallest = Math.min(smallest, gif.length);
+    if (gif.length <= GIF_MAX_BYTES) {
+      chosen = { gif, width: step.width, height: step.height };
+      if (step !== GIF_LADDER[0]) warnings.push(`Reduced to ${step.width}×${step.height} to fit the size limit.`);
+      break;
+    }
+  }
+  if (!chosen) {
+    throw new GifDpError(
+      `This GIF is too large even at 240×426 (${Math.round(smallest / 1024)} KB, limit ${Math.round(GIF_MAX_BYTES / 1024)} KB). Use a shorter or simpler GIF.`,
+    );
+  }
+
+  const preview = await sharp(input).resize(96, 96, { fit: "cover", position: "centre" }).jpeg({ quality: 80 }).toBuffer();
+
+  return {
+    gif: chosen.gif,
+    preview,
+    width: chosen.width,
+    height: chosen.height,
+    frames: keep,
+    durationMs: totalMs,
+    sourceFrames,
+    sourceDurationMs,
+    warnings,
+  };
+}

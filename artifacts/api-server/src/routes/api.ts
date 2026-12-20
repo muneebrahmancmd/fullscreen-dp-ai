@@ -7,7 +7,8 @@ import { getDb, getDataDir, User } from "../lib/db.js";
 import { isAdminUser } from "../lib/admin.js";
 import { sendAccessStatusNotification } from "../lib/email.js";
 import { isDemoMode, DEMO_USER } from "../lib/demo.js";
-import { processWhatsApp, type PairMode } from "../lib/whatsapp.js";
+import { processWhatsApp, type PairMode, type DpType } from "../lib/whatsapp.js";
+import { isGifBuffer } from "../lib/gif-dp.js";
 import { normalizePhone } from "../lib/phone.js";
 import { logger } from "../lib/logger.js";
 
@@ -176,13 +177,29 @@ router.post("/verify-code", (req: Request, res: Response) => {
 });
 
 router.post("/start", requireActiveAccess, upload.single("image"), async (req: Request, res: Response) => {
-  const { phone, socketId, mode } = req.body as { phone?: string; socketId?: string; mode?: string };
+  const { phone, socketId, mode, dpType: dpTypeRaw } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string };
   const file = req.file;
   const pairMode: PairMode = mode === "pairing" ? "pairing" : "qr";
+  // Picture is the default and keeps the existing flow. "gif" selects the animated pipeline.
+  if (dpTypeRaw !== undefined && dpTypeRaw !== "" && dpTypeRaw !== "picture" && dpTypeRaw !== "gif") {
+    if (file?.path) fs.unlink(file.path, () => {});
+    res.status(400).json({ error: "Unknown DP type. Choose Picture or GIF." });
+    return;
+  }
+  const dpType: DpType = dpTypeRaw === "gif" ? "gif" : "picture";
 
   if (!file) {
     res.status(400).json({ error: "No image uploaded" });
     return;
+  }
+
+  if (dpType === "gif") {
+    const head = await fs.promises.readFile(file.path).then((b) => b.subarray(0, 6)).catch(() => Buffer.alloc(0));
+    if (!isGifBuffer(head)) {
+      if (file.path) fs.unlink(file.path, () => {});
+      res.status(400).json({ error: "GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture mode for photos." });
+      return;
+    }
   }
 
   if (!socketId) {
@@ -206,7 +223,7 @@ router.post("/start", requireActiveAccess, upload.single("image"), async (req: R
 
   if (!io) return;
 
-  processWhatsApp({ mode: pairMode, phone: normalizedPhone, filePath: file.path, socketId, io }).catch((err) => {
+  processWhatsApp({ mode: pairMode, dpType, phone: normalizedPhone, filePath: file.path, socketId, io }).catch((err) => {
     logger.error({ err: String(err) }, "[whatsapp] unhandled flow error");
   });
 });

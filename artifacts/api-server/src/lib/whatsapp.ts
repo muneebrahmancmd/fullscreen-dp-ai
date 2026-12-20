@@ -8,6 +8,7 @@ import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
+import { processGifDp, isGifBuffer, GifDpError, type GifDpResult } from "./gif-dp.js";
 
 /**
  * WhatsApp linking over the WhatsApp Multi-Device WebSocket protocol (Baileys). No browser.
@@ -26,6 +27,15 @@ import { qrToDataUrl } from "./qr.js";
  */
 
 export type PairMode = "qr" | "pairing";
+/** "picture" = the existing static flow (default). "gif" = animated 3–4 s GIF flow (gif-dp.ts). */
+export type DpType = "picture" | "gif";
+
+/** What WhatsApp actually stored after a GIF upload (checked by fetching the profile picture URL). */
+export interface StoredDpInfo {
+  animated: boolean | null; // null = could not check
+  format: "gif" | "jpeg" | "png" | "webp" | "unknown";
+  frames: number;
+}
 
 export const BAILEYS_PACKAGE_VERSION = "7.2.4"; export const PROFILE_IMAGE_WIDTH = 2160; export const PROFILE_IMAGE_HEIGHT = 3840; // 9:16 4K fullscreen DP canvas (max; WhatsApp may compress server-side)
 export const START_BUDGET_MS = 120_000; // launch until the first QR / pairing code
@@ -60,6 +70,7 @@ export class WaFlowError extends Error {
 }
 
 export function friendlyError(err: unknown): string {
+  if (err instanceof GifDpError) return `${err.message} Click Try again.`;
   if (err instanceof WaFlowError) {
     switch (err.kind) {
       case "start_timeout":
@@ -124,6 +135,7 @@ export interface LinkSocket {
   requestPairingCode(phone: string): Promise<string>;
   updateProfilePicture(jid: string, content: Buffer, dimensions?: { width: number; height: number }): Promise<void>;
   sendMessage(jid: string, content: { text: string }): Promise<unknown>;
+  profilePictureUrl?(jid: string, type?: "preview" | "image", timeoutMs?: number): Promise<string | undefined>;
   logout(msg?: string): Promise<void>;
   end(error: Error | undefined): void;
 }
@@ -150,6 +162,10 @@ export interface LinkAttemptOptions {
   phone?: string;
   /** 9:16 up to 2160x3840, full picture, edge-extension fill, never blur, quality 100; uploaded as the profile picture. */
   image: Buffer;
+  /** GIF mode only: the processed animated GIF. When set, the GIF branch uploads it instead of `image`. */
+  gif?: GifDpResult;
+  /** Injectable check of what WhatsApp stored (tests stub it). */
+  verifyStoredPicture?: (sock: LinkSocket, jid: string) => Promise<StoredDpInfo>;
   /** Fresh per attempt: DATA_DIR/baileys_auth/session-<socketId>. */
   authDir: string;
   io: Emitter;
@@ -186,6 +202,25 @@ interface ConnectionUpdate {
  * shows the QR or pairing code, waits for approval, sets the profile picture, unlinks, and resolves.
  * Every outcome is either resolved (success) or rejected with a WaFlowError (never a silent hang).
  */
+/** Fetch the profile picture WhatsApp now serves and report whether it is still an animated GIF. */
+export async function verifyStoredPicture(sock: LinkSocket, jid: string): Promise<StoredDpInfo> {
+  const unknown: StoredDpInfo = { animated: null, format: "unknown", frames: 0 };
+  if (!sock.profilePictureUrl) return unknown;
+  const url = await sock.profilePictureUrl(jid, "image", 15_000).catch(() => undefined);
+  if (!url) return unknown;
+  const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+  if (!res.ok) return unknown;
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (isGifBuffer(buf)) {
+    const m = await sharp(buf, { animated: true }).metadata();
+    const frames = m.pages ?? 1;
+    return { animated: frames > 1, format: "gif", frames };
+  }
+  const sniff: StoredDpInfo["format"] =
+    buf[0] === 0xff && buf[1] === 0xd8 ? "jpeg" : buf[0] === 0x89 && buf[1] === 0x50 ? "png" : buf.subarray(8, 12).toString("latin1") === "WEBP" ? "webp" : "unknown";
+  return { animated: false, format: sniff, frames: 1 };
+}
+
 export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
   const makeSocket = o.makeSocket ?? realMakeSocket;
   const loadAuth = o.loadAuth ?? realLoadAuth;
@@ -226,7 +261,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     ticker = pairRefresh = null;
   };
 
-  const withTimeout = async <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => { let timer: NodeJS.Timeout | undefined; try { return await Promise.race([p, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + ms + "ms")), ms); })]); } finally { if (timer) clearTimeout(timer); } }; const unlink = (sock: LinkSocket, reason: string): Promise<boolean> => { if (unlinkPromise) return unlinkPromise; unlinkPromise = (async (): Promise<boolean> => { const meId = sock.authState.creds.me?.id ?? sock.user?.id; if (alreadyLoggedOut) { log("auto-unlink already confirmed by 401 loggedOut; cleaning session creds", { reason }); } else if (!paired && !meId) { log("auto-unlink skipped: device was never paired", { reason }); try { sock.end(undefined); } catch { /* ignore */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); return false; } else { log("auto-unlink start: calling sock.logout() to remove companion device from Linked Devices", { reason }); let closeCode: number | undefined; let resolveClose: () => void = () => undefined; const closed = new Promise<void>((resolve) => { resolveClose = resolve; }); try { sock.ev.on("connection.update", (u: ConnectionUpdate) => { if (u.connection === "close") { closeCode = statusCodeOf(u.lastDisconnect?.error); resolveClose(); } }); } catch { /* socket already gone */ } let lastErr: unknown = null; for (let attemptNo = 1; attemptNo <= 2; attemptNo++) { try { await withTimeout(sock.logout("Fullscreen DP AI: auto-unlinking device after profile picture set"), unlinkTimeoutMs, "sock.logout()"); log("sock.logout() resolved; waiting for connection close to confirm unlink", { reason, attempt: attemptNo }); lastErr = null; break; } catch (err) { lastErr = err; log("sock.logout() attempt failed", { reason, attempt: attemptNo, err: String(err).slice(0, 160) }); if (String(err).includes("timed out")) break; if (attemptNo < 2) await sleep(1_000); } } if (!lastErr) { await Promise.race([closed, sleep(Math.min(3_000, unlinkTimeoutMs))]); log(closeCode === 401 ? "auto-unlink confirmed: connection closed 401 loggedOut, companion removed" : "auto-unlink done: WhatsApp acknowledged logout, close code " + String(closeCode ?? "pending"), { reason, closeCode: closeCode ?? null }); } else { log("auto-unlink FAILED after retries; device may need manual removal in Linked Devices", { reason, err: String(lastErr).slice(0, 160) }); } } try { sock.end(undefined); } catch { /* already closed */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); log("session creds cleaned after auto-unlink", { reason }); return true; })(); return unlinkPromise; }; const fail = (error: WaFlowError) => {
+  const withTimeout = async <T,>(p: Promise<T>, ms: number, label: string): Promise<T> => { let timer: NodeJS.Timeout | undefined; try { return await Promise.race([p, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + ms + "ms")), ms); })]); } finally { if (timer) clearTimeout(timer); } }; const unlink = (sock: LinkSocket, reason: string): Promise<boolean> => { if (unlinkPromise) return unlinkPromise; unlinkPromise = (async (): Promise<boolean> => { const meId = sock.authState.creds.me?.id ?? sock.user?.id; if (alreadyLoggedOut) { log("auto-unlink already confirmed by 401 loggedOut; cleaning session creds", { reason }); } else if (!paired && !meId) { log("auto-unlink skipped: device was never paired", { reason }); try { sock.end(undefined); } catch { /* ignore */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); return false; } else { log("auto-unlink start: calling sock.logout() to remove companion device from Linked Devices", { reason }); if (sock.query && meId) { try { await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "md" }, content: [{ tag: "remove-companion-device", attrs: { jid: meId, reason: "user_initiated" } }] }); log("auto-unlink: WhatsApp acknowledged remove-companion-device", { reason }); } catch (err) { log("auto-unlink: remove-companion-device not acknowledged; continuing with sock.logout()", { reason, err: String(err).slice(0, 160) }); } } let closeCode: number | undefined; let resolveClose: () => void = () => undefined; const closed = new Promise<void>((resolve) => { resolveClose = resolve; }); try { sock.ev.on("connection.update", (u: ConnectionUpdate) => { if (u.connection === "close") { closeCode = statusCodeOf(u.lastDisconnect?.error); resolveClose(); } }); } catch { /* socket already gone */ } let lastErr: unknown = null; for (let attemptNo = 1; attemptNo <= 2; attemptNo++) { try { await withTimeout(sock.logout("Fullscreen DP AI: auto-unlinking device after profile picture set"), unlinkTimeoutMs, "sock.logout()"); log("sock.logout() resolved; waiting for connection close to confirm unlink", { reason, attempt: attemptNo }); lastErr = null; break; } catch (err) { lastErr = err; log("sock.logout() attempt failed", { reason, attempt: attemptNo, err: String(err).slice(0, 160) }); if (String(err).includes("timed out")) break; if (attemptNo < 2) await sleep(1_000); } } if (!lastErr) { await Promise.race([closed, sleep(Math.min(3_000, unlinkTimeoutMs))]); log(closeCode === 401 ? "auto-unlink confirmed: connection closed 401 loggedOut, companion removed" : "auto-unlink done: WhatsApp acknowledged logout, close code " + String(closeCode ?? "pending"), { reason, closeCode: closeCode ?? null }); } else { log("auto-unlink FAILED after retries; device may need manual removal in Linked Devices", { reason, err: String(lastErr).slice(0, 160) }); } } try { sock.end(undefined); } catch { /* already closed */ } if (activeSock === sock) activeSock = null; clearAuth(o.authDir); log("session creds cleaned after auto-unlink", { reason }); return true; })(); return unlinkPromise; }; const fail = (error: WaFlowError) => {
     if (settled) return;
     settled = true;
     clearTimers();
@@ -384,11 +419,67 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
   };
 
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
+  /** GIF mode: raw profile IQ with the animated GIF (+ first-frame preview), verify, unlink. */
+  const finishGifLink = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
+    log("gif dp: uploading animated picture", { bytes: gif.gif.length, frames: gif.frames, width: gif.width, height: gif.height, durationMs: gif.durationMs });
+    let lastErr: unknown = null;
+    for (let i = 1; i <= 3; i++) {
+      try {
+        if (!sock.query) throw new Error("socket cannot send the profile IQ");
+        await sock.query({
+          tag: "iq",
+          attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" },
+          content: [
+            { tag: "picture", attrs: { type: "image" }, content: gif.gif },
+            { tag: "picture", attrs: { type: "preview" }, content: gif.preview },
+          ],
+        });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err instanceof Error ? err.message : err);
+        log("gif dp upload attempt failed", { attempt: i, err: msg.slice(0, 160) });
+        if (/not-acceptable/.test(msg)) break; // WhatsApp refused this file: retrying the same bytes will not help
+        if (i < 3) await sleep(1200 * i);
+      }
+    }
+    if (lastErr) {
+      const msg = String(lastErr instanceof Error ? lastErr.message : lastErr).slice(0, 160);
+      await unlink(sock, "gif_failed");
+      throw new WaFlowError("profile_failed", /not-acceptable/.test(msg) ? "WhatsApp rejected the GIF file (not-acceptable)" : msg);
+    }
+    emit("step", { index: 4, status: "done" });
+    log("DP set", { at: new Date().toISOString(), dpType: "gif" });
+
+    // Give WhatsApp a moment to publish the new picture, then see what it actually stored.
+    await sleep(3000);
+    const stored = await (o.verifyStoredPicture ?? verifyStoredPicture)(sock, jid);
+    log("gif dp: stored picture check", { animated: stored.animated, format: stored.format, frames: stored.frames });
+
+    try {
+      await withTimeout(sock.sendMessage(jid, {
+        text: "✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set successfully.\n\nThis device will now be unlinked automatically from WhatsApp. No manual removal needed.",
+      }), CONFIRM_MESSAGE_TIMEOUT_MS, "sendMessage");
+    } catch {
+      /* confirmation is a bonus */
+    }
+    await unlink(sock, "dp_set_success_gif");
+    if (terminating) return;
+    emit("step", { index: 5, status: "done" });
+    emit("success", { dpType: "gif", animated: stored.animated, storedFormat: stored.format, frames: stored.frames });
+    log("success: DP set and auto-unlink finished (gif)");
+  };
+
   const finishLink = async (sock: LinkSocket): Promise<void> => { paired = true; clearTimers(); log("DP flow finishing: approval/start timers cleared so a timeout cannot interrupt auto-unlink");
     emit("step", { index: 2, status: "done" });
     const jid = selfJid(sock.user?.id ?? sock.authState.creds.me?.id ?? "");
     log("ready: setting profile picture", { jid: maskPhone(jid.split("@")[0]), imageBytes: o.image.length });
     emit("step", { index: 3, status: "done" });
+    if (o.gif) {
+      await finishGifLink(sock, jid, o.gif);
+      return;
+    }
 
     let lastErr: unknown = null; let variants: Array<{ width: number; height: number; buf: Buffer; preview?: Buffer }> = [{ width: PROFILE_IMAGE_WIDTH, height: PROFILE_IMAGE_HEIGHT, buf: o.image }]; try { const meta0 = await sharp(o.image).metadata(); const srcW = meta0.width ?? PROFILE_IMAGE_WIDTH; const preview = await sharp(o.image).resize(96, 96, { fit: "cover", position: "centre" }).jpeg({ quality: 80, chromaSubsampling: "4:2:0" }).toBuffer(); const widths = [1080, 720, 540, 450, 405, 360, 270].filter((w, idx, a) => w <= srcW && a.indexOf(w) === idx); /* HD test with preview node; proven 405x720 without preview appended below */ const built: typeof variants = []; for (const w of widths) { const h = Math.round((w * 16) / 9); built.push({ width: w, height: h, preview, buf: w === srcW && meta0.format === "jpeg" ? o.image : await sharp(o.image).resize(w, h, { kernel: "lanczos3" }).jpeg({ quality: 95, chromaSubsampling: "4:2:0" }).toBuffer() }); } built.push({ width: 405, height: 720, buf: await sharp(o.image).resize(405, 720, { kernel: "lanczos3" }).jpeg({ quality: 100, chromaSubsampling: "4:2:0" }).toBuffer() }); built.push({ width: 405, height: 720, buf: await sharp(o.image).resize(405, 720, { kernel: "lanczos3" }).jpeg({ quality: 95, chromaSubsampling: "4:2:0" }).toBuffer() }); if (built.length) variants = built; } catch { /* non-image test buffer: keep original single variant */ } let usedVariant = variants[0]!; const rejected = new Set<string>(); const attempts = variants.flatMap((v) => [v, v, v]); log("profile picture variants (largest first; WhatsApp rejected 2160x3840 not-acceptable)", { variants: variants.map((v) => `${v.width}x${v.height}:${v.buf.length}`) });
     for (let i = 1; i <= attempts.length; i++) { const variant = attempts[i - 1]!; if (rejected.has(`${variant.width}:${variant.preview ? 1 : 0}:${variant.buf.length}`)) continue;
@@ -599,6 +690,8 @@ export async function runBootDiagnostics(): Promise<void> {
 
 export interface WhatsAppOptions {
   mode: PairMode;
+  /** Default "picture" (unchanged flow). "gif" processes the upload with gif-dp.ts. */
+  dpType?: DpType;
   /** Required for pairing mode; digits only, already validated by normalizePhone(). */
   phone?: string;
   filePath: string;
@@ -606,7 +699,7 @@ export interface WhatsAppOptions {
   io: SocketIOServer;
 }
 
-export async function processWhatsApp({ mode, phone, filePath, socketId, io }: WhatsAppOptions): Promise<void> {
+export async function processWhatsApp({ mode, phone, filePath, socketId, io, dpType = "picture" }: WhatsAppOptions): Promise<void> {
   // One active flow per socket: drop any previous attempt first.
   await cancelWhatsAppFlow(socketId); if (phone) { for (const other of [...flows.values()]) { if (other.socketId !== socketId && other.phone === phone) { logger.info({ socketId, phone: maskPhone(phone) }, "[whatsapp] cancelling previous flow for same number so only one device links"); await cancelWhatsAppFlow(other.socketId); } } }
 
@@ -615,7 +708,15 @@ export async function processWhatsApp({ mode, phone, filePath, socketId, io }: W
   let release: (() => void) | null = null;
 
   try {
-    const image = await processProfileImage(filePath);
+    // Picture: the existing static pipeline. GIF: the animated pipeline (validates + trims + sizes).
+    let image: Buffer = Buffer.alloc(0);
+    let gif: GifDpResult | undefined;
+    if (dpType === "gif") {
+      gif = await processGifDp(filePath);
+      logger.info({ socketId, frames: gif.frames, durationMs: gif.durationMs, bytes: gif.gif.length, warnings: gif.warnings }, "[whatsapp] gif dp processed");
+    } else {
+      image = await processProfileImage(filePath);
+    }
     if (flow.cancelled) return;
 
     io.to(socketId).emit("step", { index: 0, status: "active" });
@@ -632,6 +733,7 @@ export async function processWhatsApp({ mode, phone, filePath, socketId, io }: W
       mode,
       phone,
       image,
+      gif,
       authDir: flow.authDir,
       io,
     });
