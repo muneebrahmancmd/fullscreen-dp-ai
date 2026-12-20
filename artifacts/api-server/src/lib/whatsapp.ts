@@ -6,6 +6,8 @@ import fs from "fs";
 import dns from "node:dns/promises";
 import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
+import { MAX_ATTEMPTS_PER_60S } from "./gif-dp.js";
+import { BURST_GROUP_SIZE, BURST_HOLD_MS, BURST_MAX_RATE_LIMITS, BURST_SPACING_MS, burstFrameIndices, burstNextDelayMs, identifyImage, buildRawFormat, buildProfileIq, nextRawFormat, recordRawAttempt, EMPTY_RAW_STATE, proofSummary, proofText, type ProofEvent, type RawMatrixState, type RawServerResult } from "./dp-proof.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
 import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, planLoopFrames, sha8, hashChanged, rateLimitPenaltyMs, FRAME_CYCLE_SIZE, LOOP_INTERVAL_START_MS, LOOP_INTERVAL_MAX_MS, RATE_LIMIT_PAUSE_MS, LOOP_MAX_CONSECUTIVE_REFUSALS, GIF_SESSION_MS, GIF_SESSION_MAX_MS, GIF_LOOP_FRAMES, GIF_UPLOAD_TIMEOUT_MS, type GifDpResult } from "./gif-dp.js";
@@ -17,6 +19,23 @@ interface GifResume {
   idxPos: number; accepted: number; refused: number; rateLimits: number; consecutiveRateLimits: number; consecutiveRefusals: number; phaseARateLimits: number;
   firstFrameConfirmed: boolean; reconnects: number; stopRequested: boolean; waits: number;
   viewerChanged: number; viewerSame: number; viewerUnavailable: number; lastViewerHash: string | null;
+  burstRequested: boolean; burst: boolean; burstGroup: number; burstFellBack: boolean; proof: ProofEvent[];
+}
+/** Raw-experiment matrix state, kept in DATA_DIR so the order and the stop streaks survive restarts. */
+function loadRawState(p: string): RawMatrixState {
+  try {
+    return { ...EMPTY_RAW_STATE, ...(JSON.parse(fs.readFileSync(p, "utf8")) as Partial<RawMatrixState>) };
+  } catch {
+    return { ...EMPTY_RAW_STATE, attempted: [] };
+  }
+}
+function saveRawState(p: string, st: RawMatrixState): void {
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(st));
+  } catch (err) {
+    logger.warn({ err: String(err instanceof Error ? err.message : err).slice(0, 120) }, "[whatsapp] raw-exp state not saved");
+  }
 }
 /** A socket closed mid-GIF-session: the attempt loop opens a new socket and the loop resumes. */
 class TransientClose extends Error {
@@ -194,6 +213,12 @@ export interface LinkAttemptOptions {
   rateLimitPauseMs?: number;
   gifSessionMs?: number;
   gifSessionMaxMs?: number;
+  /** Pacing for the GIF loop: "safe" (default, 15 s) or "burst" (opt-in, 4 changes 2.75 s apart then 75 s). */
+  pacing?: "safe" | "burst";
+  /** Opt-in raw-format experiment (test account only). Off by default. */
+  experimentRaw?: boolean;
+  /** Test hook: where the raw matrix state is kept. Default DATA_DIR/raw-exp-state.json. */
+  rawStatePath?: string;
   loopIntervalMs?: number;
   /** Clock for the session timer (tests use a fake one). */
   now?: () => number;
@@ -505,19 +530,23 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     class StopLadder extends Error {
       name = "GifLadderStopped";
     }
-    type Exit = "stopped" | "cancelled" | "transient" | "time-limit" | "refused";
+    type Exit = "stopped" | "cancelled" | "transient" | "time-limit" | "refused" | "burst-rate-stop";
 
     let st = gifResume;
     if (!st) {
       const sessionMs = Math.min(o.gifSessionMs ?? GIF_SESSION_MS, o.gifSessionMaxMs ?? GIF_SESSION_MAX_MS);
       const plan = await planLoopFrames(gif.source, gif.keep, GIF_LOOP_FRAMES, W, H);
+      const burstReq = o.pacing === "burst";
+      /** Burst: 4 evenly spread frames (story arc). Safe: the full distinct loop. */
+      const pickFrames = burstReq ? burstFrameIndices(plan.frames.length) : plan.frames.map((_, i) => i);
       st = {
-        frames: plan.frames, frameHashes: plan.frameHashes, N: plan.indices.length, candidates: plan.candidates,
+        frames: pickFrames.map((i) => plan.frames[i]!), frameHashes: pickFrames.map((i) => plan.frameHashes[i]!), N: pickFrames.length, candidates: plan.candidates,
         minPairDiff: plan.minPairDiff, sessionMs, sessionStart: 0, sessionEnd: 0,
-        nextDelayMs: o.loopIntervalMs ?? LOOP_INTERVAL_START_MS, nextAt: 0,
+        nextDelayMs: burstReq ? BURST_SPACING_MS : (o.loopIntervalMs ?? LOOP_INTERVAL_START_MS), nextAt: 0,
         idxPos: 0, accepted: 0, refused: 0, rateLimits: 0, consecutiveRateLimits: 0, consecutiveRefusals: 0, phaseARateLimits: 0,
         firstFrameConfirmed: false, reconnects: 0, stopRequested: false, waits: 0,
         viewerChanged: 0, viewerSame: 0, viewerUnavailable: 0, lastViewerHash: null,
+        burstRequested: burstReq, burst: burstReq, burstGroup: burstReq ? 1 : 0, burstFellBack: false, proof: [],
       };
       gifResume = st;
       log("gif dp: routes skipped (refused by WhatsApp live, 2026-12-20)", { gif: "not-acceptable", "animated-webp": "not-acceptable", "frame-1080x1920": "not-acceptable" });
@@ -526,6 +555,10 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     }
     const S = st;
     const N = S.N;
+    /** Proof log: every attempt, viewer check and mode change, with time since the flow started. */
+    const pushProof = (kind: string, data: Record<string, unknown>) => {
+      S.proof.push({ t: Date.now() - startAt, ts: new Date().toISOString(), kind, ...data });
+    };
     gifSessions.set(o.socketId, { stop: () => { S.stopRequested = true; log("gif session: Stop button pressed", { source: "stop-button", framesAccepted: S.accepted }); } });
 
     const sessionEvent = (state: string, extra: Record<string, unknown> = {}) =>
@@ -535,6 +568,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         nextAt: S.nextAt ? Date.now() + Math.max(0, S.nextAt - clock()) : null,
         sessionMs: S.sessionMs, framesAccepted: S.accepted, framesPerLoop: N, distinctFrames: N,
         intervalMs: S.nextDelayMs, limited: S.consecutiveRateLimits > 0,
+        burst: S.burst,
         rateLimits: S.rateLimits, refused: S.refused, reconnects: S.reconnects,
         viewerChanged: S.viewerChanged, viewerSame: S.viewerSame,
         ...extra,
@@ -579,11 +613,13 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
             "profile upload",
           );
           log("DP attempt accepted", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result: "accepted", gen: sockGen(sock) });
+          pushProof("attempt", { frame: meta.frame ?? null, loop: meta.loop ?? null, result: "accepted", bytes: image.length, attempt: i });
           return { result: "accepted", response: null };
         } catch (err) {
           const msg = String(err instanceof Error ? err.message : err).slice(0, 160);
           const result: Upload = /not-acceptable/.test(msg) ? "refused" : /rate-overlimit|overlimit/i.test(msg) ? "rate-limited" : /timed out/.test(msg) ? "timeout" : "error";
           log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result, whatsappResponse: msg, gen: sockGen(sock) });
+          pushProof("attempt", { frame: meta.frame ?? null, loop: meta.loop ?? null, result, attempt: i, whatsappResponse: msg });
           if (result !== "error") return { result, response: msg };
           if (/Connection Closed|closed/i.test(msg) || closedSocks.has(sock)) throw new StopLadder();
           if (i < 3) await sleep(1200 * i);
@@ -610,11 +646,12 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       } catch (err) {
         log("viewer-check unavailable", { frame, loop, err: String(err instanceof Error ? err.message : err).slice(0, 120) });
       }
-      if (!bytes) { S.viewerUnavailable++; return; }
+      if (!bytes) { S.viewerUnavailable++; pushProof("viewer", { frame, loop, changed: "unavailable" }); return; }
       const hash = sha8(bytes);
       const changed = hashChanged(S.lastViewerHash, hash);
       S.lastViewerHash = hash;
       if (changed) S.viewerChanged++; else S.viewerSame++;
+      pushProof("viewer", { frame, loop, hash, changed });
       log(`viewer-check frame=${frame} hash=${hash} changed=${changed}`, { loop, setFrameHash: S.frameHashes[(frame - 1) % N], gen: sockGen(sock) });
       if (!changed) log("viewer-check: stored picture unchanged after an accepted frame (WhatsApp caching, or identical bytes); repeated values are a bug to investigate", { frame, hash });
     };
@@ -656,7 +693,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         S.accepted = 1;
         S.idxPos = 1;
         S.consecutiveRateLimits = 0;
-        S.nextDelayMs = o.loopIntervalMs ?? LOOP_INTERVAL_START_MS;
+        S.nextDelayMs = S.burst ? BURST_SPACING_MS : (o.loopIntervalMs ?? LOOP_INTERVAL_START_MS);
         S.sessionStart = clock();
         S.sessionEnd = S.sessionStart + S.sessionMs;
         log("gif session live", { sessionMs: S.sessionMs, framesPerLoop: N, paceMs: S.nextDelayMs, gen: sockGen(sock) });
@@ -685,13 +722,30 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         if (r.result === "accepted") {
           S.accepted++;
           S.consecutiveRateLimits = 0;
-          S.nextDelayMs = o.loopIntervalMs ?? LOOP_INTERVAL_START_MS;
+          if (S.burst) {
+            S.burstGroup++;
+            S.nextDelayMs = burstNextDelayMs(S.burstGroup);
+            if (S.burstGroup >= BURST_GROUP_SIZE) S.burstGroup = 0;
+          } else {
+            S.nextDelayMs = o.loopIntervalMs ?? LOOP_INTERVAL_START_MS;
+          }
           S.idxPos++;
           await viewerCheck(pos + 1, loop);
         } else if (r.result === "rate-limited") {
           S.rateLimits++;
           S.consecutiveRateLimits++;
+          if (S.burst) {
+            // Burst got a rate limit: fall back to the safe 15 s cadence for the rest of the session.
+            S.burst = false; S.burstGroup = 0; S.burstFellBack = true;
+            log("mode-fallback", { from: "burst", to: "safe-15s", reason: "rate-overlimit", frame: pos + 1, loop, rateLimits: S.rateLimits, ts: new Date().toISOString() });
+            pushProof("mode-fallback", { from: "burst", to: "safe-15s", frame: pos + 1, loop, reason: "rate-overlimit" });
+          }
           S.nextDelayMs = rateLimitPenaltyMs(S.consecutiveRateLimits);
+          if (S.burstRequested && S.rateLimits >= BURST_MAX_RATE_LIMITS) {
+            log("burst: auto-stop after repeated rate-overlimits", { rateLimits: S.rateLimits, framesAccepted: S.accepted, ts: new Date().toISOString() });
+            exit = "burst-rate-stop";
+            break;
+          }
           log("rate-overlimit: holding this frame, no rapid retries", { frame: pos + 1, loop, holdMs: S.nextDelayMs, consecutive: S.consecutiveRateLimits, ts: new Date().toISOString() });
         } else {
           S.refused++;
@@ -719,6 +773,18 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     const loops = Math.floor(S.idxPos / N);
     log("gif session ended", { reason: exit, framesAccepted: S.accepted, framesRefused: S.refused, rateLimits: S.rateLimits, reconnects: S.reconnects, loops, sessionSeconds, viewerChanged: S.viewerChanged, viewerSame: S.viewerSame, viewerUnavailable: S.viewerUnavailable, ts: new Date().toISOString() });
 
+    {
+      const proof = proofSummary({
+        mode: S.burstRequested ? "burst" : "safe-15s",
+        burstFellBack: S.burstFellBack,
+        experimentRaw: o.experimentRaw === true,
+        pacing: { startIntervalMs: LOOP_INTERVAL_START_MS, holdMs: BURST_HOLD_MS, burstSpacingMs: BURST_SPACING_MS, burstGroup: S.burstGroup, maxAttemptsPer60s: MAX_ATTEMPTS_PER_60S, sessionMs: S.sessionMs },
+        result: { reason: exit, framesAccepted: S.accepted, framesRefused: S.refused, rateLimits: S.rateLimits, reconnects: S.reconnects, sessionSeconds, framesPerLoop: N, viewerChanged: S.viewerChanged, viewerSame: S.viewerSame, viewerUnavailable: S.viewerUnavailable },
+        events: [...rawProofEvents, ...S.proof],
+      });
+      emit("proof", { text: proofText(proof), json: proof });
+      log("proof log ready", { events: proof.events.length, reason: exit });
+    }
     if (exit === "cancelled") return; // the cancel path unlinks; no success is reported
     if (!S.firstFrameConfirmed) throw new WaFlowError("cancelled", "stopped before the first frame");
 
@@ -747,6 +813,8 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       loops,
       sessionSeconds,
       changeIntervalSeconds: Math.round(LOOP_INTERVAL_START_MS / 1000),
+      mode: S.burstRequested ? "burst" : "safe-15s",
+      burstFellBack: S.burstFellBack,
       viewerChanged: S.viewerChanged,
       viewerSame: S.viewerSame,
       viewerUnavailable: S.viewerUnavailable,
@@ -758,7 +826,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     });
     log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", framesAccepted: S.accepted, reason: exit, sessionSeconds, reconnects: S.reconnects, viewerChanged: S.viewerChanged, viewerSame: S.viewerSame });
 
-    const why = exit === "stopped" ? "you stopped the animation" : exit === "refused" ? "WhatsApp refused frames repeatedly" : "the 10 minute session ended";
+    const why = exit === "stopped" ? "you stopped the animation" : exit === "refused" ? "WhatsApp refused frames repeatedly" : exit === "burst-rate-stop" ? "WhatsApp limited burst changes twice, so the session stopped" : "the session time ended";
     try {
       await withTimeout(sock.sendMessage(jid, {
         text: `✅ *Fullscreen DP AI*\n\nYour profile picture animated live for ${sessionSeconds} s (${S.accepted} frame changes, ${why}).\n\nWhatsApp keeps the last frame as your picture now. This device is now unlinked automatically. No manual removal needed.`,
@@ -769,8 +837,72 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     await unlink(sock, `dp_session_end_${exit}`);
   };
 
+  /** Raw-format experiment: one format per linked session, bytes sent without generateProfilePicture. */
+  const rawProofEvents: ProofEvent[] = [];
+  const flowStartAt = Date.now();
+  const runRawExperiment = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<boolean> => {
+    const statePath = o.rawStatePath ?? path.join(getDataDir(), "raw-exp-state.json");
+    const st0 = loadRawState(statePath);
+    const fmt = nextRawFormat(st0);
+    if (!fmt) {
+      log("raw-exp: matrix stopped or finished; no raw attempt this session", { stopped: st0.stopped, stopReason: st0.stopReason, attempted: st0.attempted });
+      return false;
+    }
+    const fetchFn = o.viewerFetch ?? fetchStoredPictureBytes;
+    const storedBytes = async (): Promise<Buffer | null> => {
+      try { return await withTimeout(fetchFn(sock, jid), 10_000, "raw viewer"); } catch { return null; }
+    };
+    const beforeBytes = await storedBytes();
+    const beforeHash = beforeBytes ? sha8(beforeBytes) : "none";
+    const image = await buildRawFormat(fmt, gif.gif);
+    const sent = identifyImage(image);
+    let server: RawServerResult = "other";
+    let serverMsg = "";
+    try {
+      if (!sock.query) throw new Error("socket cannot send the raw profile IQ");
+      await withTimeout(sock.query(buildProfileIq(image, gif.preview) as unknown as Record<string, unknown>), o.gifUploadTimeoutMs ?? GIF_UPLOAD_TIMEOUT_MS, "raw profile upload");
+      server = "accepted";
+    } catch (err) {
+      serverMsg = String(err instanceof Error ? err.message : err).slice(0, 160);
+      server = /not-acceptable/.test(serverMsg) ? "not-acceptable" : /overlimit/i.test(serverMsg) ? "rate-overlimit" : "other";
+    }
+    await sleep(3000);
+    const after = await storedBytes();
+    const stored = after ? identifyImage(after) : null;
+    const storedHash = after ? sha8(after) : "none";
+    const viewerChanged = storedHash !== beforeHash;
+    const storedAnimated = stored?.animated === true;
+    const storedMagic = stored ? stored.magic.slice(0, 16) : "none";
+    const magic = sent.magic.slice(0, 16);
+    log(`raw-exp format=${fmt} bytes=${image.length} magic=${magic} frames=${sent.frames} server=${server} storedMagic=${storedMagic} storedAnimated=${storedAnimated} storedHash=${storedHash} viewerChanged=${viewerChanged}`, {
+      format: fmt, bytes: image.length, magic, frames: sent.frames, server, whatsappResponse: serverMsg || null,
+      storedFormat: stored?.format ?? "unknown", storedFrames: stored?.frames ?? 0, beforeHash, gen: sockGen(sock),
+    });
+    rawProofEvents.push({ t: Date.now() - flowStartAt, ts: new Date().toISOString(), kind: "raw-exp", format: fmt, bytes: image.length, magic, frames: sent.frames, server, storedMagic, storedAnimated, storedHash, viewerChanged });
+    const next = recordRawAttempt(st0, fmt, server, storedAnimated);
+    saveRawState(statePath, next);
+    if (next.stopped) log("raw-exp: matrix stopped", { reason: next.stopReason, keptAnimated: next.keptAnimated });
+    return next.keptAnimated !== null;
+  };
+
   /** GIF branch entry. A TransientClose propagates so the attempt loop reconnects and resumes. */
   const finishGifLink = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
+    if (o.experimentRaw && gifResume === null) {
+      const kept = await runRawExperiment(sock, jid, gif).catch((err) => {
+        log("raw-exp: failed before the GIF loop; continuing with the GIF loop", { err: String(err instanceof Error ? err.message : err).slice(0, 160) });
+        return false;
+      });
+      if (kept) {
+        emit("step", { index: 4, status: "done" });
+        emit("step", { index: 5, status: "done" });
+        emit("success", { dpType: "gif", method: "raw-animated", methodLabel: "raw animated format kept (experiment)", animatedLive: true, reason: "raw-animated-kept", framesAccepted: 1, framesRefused: 0, rateLimits: 0, reconnects: 0, static: false, animated: true, partial: false });
+        const proof = proofSummary({ mode: "safe-15s", burstFellBack: false, experimentRaw: true, pacing: { startIntervalMs: LOOP_INTERVAL_START_MS, holdMs: BURST_HOLD_MS, burstSpacingMs: BURST_SPACING_MS, burstGroup: 0, maxAttemptsPer60s: MAX_ATTEMPTS_PER_60S, sessionMs: 0 }, result: { reason: "raw-animated-kept" }, events: [...rawProofEvents] });
+        emit("proof", { text: proofText(proof), json: proof });
+        log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "raw-animated", reason: "raw-animated-kept" });
+        await unlink(sock, "raw_animated_kept");
+        return;
+      }
+    }
     await runGifLadder(sock, jid, gif);
   };
 
@@ -1000,9 +1132,13 @@ export interface WhatsAppOptions {
   filePath: string;
   socketId: string;
   io: SocketIOServer;
+  /** GIF only: "safe" (default) or "burst" (opt-in). */
+  pacing?: "safe" | "burst";
+  /** GIF only: raw-format experiment (off by default, test account only). */
+  experimentRaw?: boolean;
 }
 
-export async function processWhatsApp({ mode, phone, filePath, socketId, io, dpType = "picture" }: WhatsAppOptions): Promise<void> {
+export async function processWhatsApp({ mode, phone, filePath, socketId, io, dpType = "picture", pacing, experimentRaw }: WhatsAppOptions): Promise<void> {
   // One active flow per socket: drop any previous attempt first.
   await cancelWhatsAppFlow(socketId); if (phone) { for (const other of [...flows.values()]) { if (other.socketId !== socketId && other.phone === phone) { logger.info({ socketId, phone: maskPhone(phone) }, "[whatsapp] cancelling previous flow for same number so only one device links"); await cancelWhatsAppFlow(other.socketId); } } }
 
@@ -1037,6 +1173,7 @@ export async function processWhatsApp({ mode, phone, filePath, socketId, io, dpT
       phone,
       image,
       gif,
+      pacing, experimentRaw,
       authDir: flow.authDir,
       io,
     });

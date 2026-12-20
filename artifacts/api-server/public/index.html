@@ -466,6 +466,13 @@
     .countdown { font-size:12px; opacity:.75; margin-top:6px; }
     .qr-img { width:230px; height:230px; background:#fff; border-radius:12px; padding:8px; image-rendering:pixelated; }
     .gif-info { font-size:13px; color:#555; margin-top:6px; text-align:center; }
+    .gif-options { position:relative; z-index:5; margin:10px 0 4px; padding:10px 12px; border-radius:10px; background:#f8fafc; border:1px solid #cbd5e1; font-size:13px; color:#1f2937; text-align:left; }
+    .gif-options label { display:block; margin:6px 0; cursor:pointer; }
+    .gif-opt-title { font-weight:700; margin:0 0 4px; color:#0f172a; }
+    .gif-burst-warn { margin:6px 0; padding:8px 10px; border-radius:8px; background:#fff7ed; border:1px solid #fb923c; color:#7c2d12; font-weight:600; }
+    .proof-box { margin:10px 0 0; text-align:center; }
+    .proof-btn { padding:10px 16px; border-radius:10px; border:1px solid #25d366; background:#fff; color:#06210f; font-weight:700; cursor:pointer; }
+    .proof-status { display:block; font-size:12px; color:#1f2937; margin-top:6px; }
     .gif-session { display:none; margin:14px 0; padding:14px; border-radius:12px; background:#f0fdf4; border:1px solid #25d366; text-align:center; color:#06210f; }
     .gif-session-title { font-weight:700; margin:0 0 6px; color:#06210f; }
     .gif-session-meta { font-size:13px; color:#1f2937; margin:4px 0; }
@@ -539,6 +546,13 @@
             <span>image selected ✓</span>
           </div>
           <div class="gif-info" id="gifInfo" style="display:none"></div>
+          <div class="gif-options" id="gifOptions" style="display:none">
+            <p class="gif-opt-title">Pacing</p>
+            <label><input type="radio" name="pacing" value="safe" checked> Safe: one change about every 15 seconds (default)</label>
+            <label><input type="radio" name="pacing" value="burst"> Burst (test account recommended): 4 changes about 3 seconds apart, then a pause of about 75 seconds</label>
+            <p class="gif-burst-warn" id="burstWarn" style="display:none">Burst: DP changes ~3s apart 4 times, then pauses ~75s. Higher limit/ban risk, test account recommended.</p>
+            <label><input type="checkbox" id="rawExp"> Experiment: raw animated formats (test account only)</label>
+          </div>
         </div>
       </div>
       <div class="form-error" id="formError" role="alert"></div>
@@ -620,6 +634,10 @@
     <h2 class="success-title">Profile Updated</h2>
     <p class="success-sub">Your fullscreen DP is now live on WhatsApp</p>
     <p class="success-sub" id="gifNote" style="display:none"></p>
+    <div class="proof-box" id="proofBox" style="display:none">
+      <button type="button" class="proof-btn" id="copyProofBtn">Copy proof log</button>
+      <span class="proof-status" id="proofStatus">Copy this and send it back. It has the timestamps, each attempt, the viewer checks and the Baileys version.</span>
+    </div>
     <img class="success-img" id="successImg" src="" alt="Your DP" />
     <div class="share-card">
       <div class="share-title">Made with Fullscreen DP AI</div>
@@ -692,6 +710,7 @@
     function showGifSession(p) {
       const box = document.getElementById('gifSession');
       box.style.display = 'block';
+      if (p && p.burst) document.querySelector('.gif-session-guide').textContent = 'Burst mode: about 3 s between changes, 4 changes, then a pause of about 75 s. Keep this page open and check from another phone.';
       document.getElementById('gifStopBtn').disabled = false;
       document.getElementById('gifStopBtn').textContent = 'Stop';
       if (typeof p.endsAt === 'number') sessionEndsAt = p.endsAt;
@@ -812,6 +831,7 @@
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
       });
+      document.getElementById('gifOptions').style.display = dpType === 'gif' ? '' : 'none';
       const input = document.getElementById('fileInput');
       input.setAttribute('accept', dpType === 'gif' ? 'image/gif' : 'image/*');
       document.getElementById('uploadLabel').textContent = dpType === 'gif' ? 'Upload Your Animated GIF (3-4 seconds)' : 'Upload Your Photo';
@@ -903,6 +923,8 @@
       formData.append('image', uploadedFile);
       formData.append('mode', connectMode);
       formData.append('dpType', dpType);
+      formData.append('pacing', document.querySelector('input[name="pacing"]:checked')?.value || 'safe');
+      formData.append('experimentRaw', dpType === 'gif' && document.getElementById('rawExp').checked ? '1' : '0');
       formData.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
       formData.append('socketId', socketId);
 
@@ -959,12 +981,13 @@
     function showGifNote(p) {
       const el = document.getElementById('gifNote');
       if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
+      if (p.method === 'raw-animated') { el.style.display = ''; el.textContent = 'Experiment: WhatsApp kept an animated format as your picture. Copy the proof log and send it back.'; return; }
       if (p.method === 'gif-loop') {
         const stopped = p.reason === 'stopped' ? ' You stopped it early.' : p.reason === 'refused' ? ' WhatsApp refused frame changes repeatedly, so the session ended early.' : '';
         const viewer = (p.viewerChanged || 0) > 0
           ? 'Viewer check: ' + p.viewerChanged + ' checks of your stored picture showed a new frame.'
           : 'Viewer check: no change was confirmed on the stored picture, so check your profile from another phone.';
-        el.textContent = 'Animated live for ' + p.sessionSeconds + ' s: ' + p.framesAccepted + ' frame changes were set, looping ' + p.framesPerLoop + ' distinct frames. WhatsApp limits how often a profile picture can change, so changes came about every ' + (p.changeIntervalSeconds || 15) + ' s and were held longer when WhatsApp limited them (' + (p.rateLimits || 0) + ' limits).' + stopped + ' ' + viewer + ' The animation runs only while this session is live. After it ends, this device is unlinked and your DP rests on the last frame. WhatsApp rejects animated GIF/WebP profile pictures (not-acceptable), so this live loop is the only animated route.';
+        el.textContent = 'Animated live for ' + p.sessionSeconds + ' s: ' + p.framesAccepted + ' frame changes were set, looping ' + p.framesPerLoop + ' distinct frames. WhatsApp limits how often a profile picture can change, so changes came about every ' + (p.changeIntervalSeconds || 15) + ' s and were held longer when WhatsApp limited them (' + (p.rateLimits || 0) + ' limits).' + stopped + ' ' + viewer + ' ' + (p.mode === 'burst' ? (p.burstFellBack ? 'Burst mode fell back to the safe 15 s cadence after WhatsApp limited it.' : 'Burst mode ran: 4 changes about 3 s apart, then a pause of about 75 s.') : '') + ' The animation runs only while this session is live. After it ends, this device is unlinked and your DP rests on the last frame. WhatsApp rejects animated GIF/WebP profile pictures (not-acceptable), so this live loop is the only animated route.';
       }
       else if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
       else if (p.method === 'animated-webp') el.textContent = 'Method: animated WebP (accepted by WhatsApp). Open your profile to see whether it animates.';
@@ -976,6 +999,33 @@
 
     socket.on('gif-session', (p) => {
       showGifSession(p);
+    });
+
+    // Burst warning: shown only while Burst pacing is selected.
+    document.addEventListener("change", (e) => {
+      if (e.target && e.target.name === "pacing") {
+        document.getElementById("burstWarn").style.display = e.target.value === "burst" ? "" : "none";
+      }
+    });
+    // Proof log: the server sends the full text when a GIF session ends (success, stop, or failure after the loop).
+    let lastProofText = '';
+    socket.on('proof', (p) => {
+      lastProofText = (p && p.text) || '';
+      document.getElementById('proofBox').style.display = 'block';
+    });
+    document.getElementById('copyProofBtn').addEventListener('click', async () => {
+      const st = document.getElementById('proofStatus');
+      if (!lastProofText) { st.textContent = 'No proof log yet. It appears when the GIF session ends.'; return; }
+      try {
+        await navigator.clipboard.writeText(lastProofText);
+        st.textContent = 'Copied. Paste it into a message and send it back.';
+      } catch (e) {
+        const ta = document.createElement('textarea');
+        ta.value = lastProofText; document.body.appendChild(ta); ta.select();
+        let ok = false; try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+        ta.remove();
+        st.textContent = ok ? 'Copied. Paste it into a message and send it back.' : 'Copy failed: select the text from the proof box, or ask for the log another way.';
+      }
     });
 
     socket.on('success', (payload) => {
