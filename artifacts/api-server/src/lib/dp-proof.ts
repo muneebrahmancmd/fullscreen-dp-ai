@@ -21,6 +21,8 @@ export const BURST_SPACING_MS = 2_750;
 export const BURST_HOLD_MS = 75_000;
 /** Burst mode stops the whole session after this many rate-overlimits. */
 export const BURST_MAX_RATE_LIMITS = 2;
+/** Ban-safe (default) mode: stop and unlink after this many rate-overlimits in one session. */
+export const SAFE_MAX_RATE_LIMITS = 3;
 
 /** Four frames spread across the loop so the story arc still reads (evenly sampled). */
 export function burstFrameIndices(n: number): number[] {

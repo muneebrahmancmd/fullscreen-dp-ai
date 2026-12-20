@@ -194,7 +194,7 @@ router.post("/verify-code", (req: Request, res: Response) => {
 });
 
 router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res: Response) => {
-  const { phone, socketId, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; pacing?: string; experimentRaw?: string; attemptId?: string };
+  const { phone, socketId, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId, burstConfirm } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; pacing?: string; experimentRaw?: string; attemptId?: string; burstConfirm?: string };
   const reject = (status: number, body: { code: string; error: string; limitBytes?: number }, bytes?: number) => {
     logger.warn({ code: body.code, reason: body.error, bytes, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId }, "start rejected");
     res.status(status).json(body);
@@ -202,6 +202,8 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
   // GIF options. Safe pacing is the default. Burst and the raw experiment are explicit opt-ins.
   const pacing: "safe" | "burst" = pacingRaw === "burst" ? "burst" : "safe";
   const experimentRaw = experimentRawRaw === "1" || experimentRawRaw === "true";
+  // Burst is never the default: the server also refuses it unless the user confirmed the warning.
+  const burstConfirmed = burstConfirm === "1";
   const file = req.file;
   const pairMode: PairMode = mode === "pairing" ? "pairing" : "qr";
   // Picture is the default and keeps the existing flow. "gif" selects the animated pipeline.
@@ -214,6 +216,12 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
 
   if (!file) {
     reject(400, START_ERRORS.noFile());
+    return;
+  }
+
+  if (pacingRaw === "burst" && !burstConfirmed) {
+    if (file.path) fs.unlink(file.path, () => {});
+    reject(400, START_ERRORS.burstNotConfirmed(), file.size);
     return;
   }
 

@@ -7,7 +7,7 @@ import dns from "node:dns/promises";
 import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
 import { MAX_ATTEMPTS_PER_60S } from "./gif-dp.js";
-import { BURST_GROUP_SIZE, BURST_HOLD_MS, BURST_MAX_RATE_LIMITS, BURST_SPACING_MS, burstFrameIndices, burstNextDelayMs, identifyImage, buildRawFormat, buildProfileIq, nextRawFormat, recordRawAttempt, EMPTY_RAW_STATE, proofSummary, proofText, type ProofEvent, type RawMatrixState, type RawServerResult } from "./dp-proof.js";
+import { BURST_GROUP_SIZE, BURST_HOLD_MS, BURST_MAX_RATE_LIMITS, SAFE_MAX_RATE_LIMITS, BURST_SPACING_MS, burstFrameIndices, burstNextDelayMs, identifyImage, buildRawFormat, buildProfileIq, nextRawFormat, recordRawAttempt, EMPTY_RAW_STATE, proofSummary, proofText, type ProofEvent, type RawMatrixState, type RawServerResult } from "./dp-proof.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
 import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, planLoopFrames, sha8, hashChanged, rateLimitPenaltyMs, FRAME_CYCLE_SIZE, LOOP_INTERVAL_START_MS, LOOP_INTERVAL_MAX_MS, RATE_LIMIT_PAUSE_MS, LOOP_MAX_CONSECUTIVE_REFUSALS, GIF_SESSION_MS, GIF_SESSION_MAX_MS, GIF_LOOP_FRAMES, GIF_UPLOAD_TIMEOUT_MS, type GifDpResult } from "./gif-dp.js";
@@ -530,7 +530,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     class StopLadder extends Error {
       name = "GifLadderStopped";
     }
-    type Exit = "stopped" | "cancelled" | "transient" | "time-limit" | "refused" | "burst-rate-stop";
+    type Exit = "stopped" | "cancelled" | "transient" | "time-limit" | "refused" | "burst-rate-stop" | "rate-stop";
 
     let st = gifResume;
     if (!st) {
@@ -741,9 +741,11 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
             pushProof("mode-fallback", { from: "burst", to: "safe-15s", frame: pos + 1, loop, reason: "rate-overlimit" });
           }
           S.nextDelayMs = rateLimitPenaltyMs(S.consecutiveRateLimits);
-          if (S.burstRequested && S.rateLimits >= BURST_MAX_RATE_LIMITS) {
-            log("burst: auto-stop after repeated rate-overlimits", { rateLimits: S.rateLimits, framesAccepted: S.accepted, ts: new Date().toISOString() });
-            exit = "burst-rate-stop";
+          // Auto-stop (then unlink, via the normal session-end path). Burst: 2nd rate-overlimit. Ban-safe: 3rd.
+          const stopAt = S.burstRequested ? BURST_MAX_RATE_LIMITS : SAFE_MAX_RATE_LIMITS;
+          if (S.rateLimits >= stopAt) {
+            log(S.burstRequested ? "burst: auto-stop after repeated rate-overlimits" : "safe: auto-stop after repeated rate-overlimits", { rateLimits: S.rateLimits, framesAccepted: S.accepted, ts: new Date().toISOString() });
+            exit = S.burstRequested ? "burst-rate-stop" : "rate-stop";
             break;
           }
           log("rate-overlimit: holding this frame, no rapid retries", { frame: pos + 1, loop, holdMs: S.nextDelayMs, consecutive: S.consecutiveRateLimits, ts: new Date().toISOString() });
@@ -826,7 +828,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     });
     log("DP set", { at: new Date().toISOString(), dpType: "gif", method: "gif-loop", framesAccepted: S.accepted, reason: exit, sessionSeconds, reconnects: S.reconnects, viewerChanged: S.viewerChanged, viewerSame: S.viewerSame });
 
-    const why = exit === "stopped" ? "you stopped the animation" : exit === "refused" ? "WhatsApp refused frames repeatedly" : exit === "burst-rate-stop" ? "WhatsApp limited burst changes twice, so the session stopped" : "the session time ended";
+    const why = exit === "stopped" ? "you stopped the animation" : exit === "refused" ? "WhatsApp refused frames repeatedly" : exit === "burst-rate-stop" ? "WhatsApp limited burst changes twice, so the session stopped" : exit === "rate-stop" ? "WhatsApp limited changes repeatedly, so the session stopped early to keep your account safe" : "the session time ended";
     try {
       await withTimeout(sock.sendMessage(jid, {
         text: `✅ *Fullscreen DP AI*\n\nYour profile picture animated live for ${sessionSeconds} s (${S.accepted} frame changes, ${why}).\n\nWhatsApp keeps the last frame as your picture now. This device is now unlinked automatically. No manual removal needed.`,

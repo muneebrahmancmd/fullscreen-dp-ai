@@ -548,10 +548,12 @@
           <div class="gif-info" id="gifInfo" style="display:none"></div>
           <div class="gif-options" id="gifOptions" style="display:none">
             <p class="gif-opt-title">Pacing</p>
-            <label><input type="radio" name="pacing" value="safe" checked> Safe: one change about every 15 seconds (default)</label>
-            <label><input type="radio" name="pacing" value="burst"> Burst (test account recommended): 4 changes about 3 seconds apart, then a pause of about 75 seconds</label>
-            <p class="gif-burst-warn" id="burstWarn" style="display:none">Burst: DP changes ~3s apart 4 times, then pauses ~75s. Higher limit/ban risk, test account recommended.</p>
-            <label><input type="checkbox" id="rawExp"> Experiment: raw animated formats (test account only)</label>
+            <label><input type="radio" name="pacing" value="safe" checked> <strong>Ban-safe (recommended for main account)</strong>: one change about every 15 seconds, stops early if WhatsApp limits it repeatedly</label>
+            <label><input type="radio" name="pacing" value="burst"> Burst: 4 changes about 3 seconds apart, then a pause of about 75 seconds. <em>Higher limit/ban risk — test account only, not main account</em></label>
+            <p class="gif-burst-warn" id="burstWarn" style="display:none">Higher limit/ban risk — test account only, not main account. Burst falls back to Ban-safe on the first WhatsApp limit and stops on the second.</p>
+            <p class="gif-burst-warn" id="ban-note" style="font-weight:500">No method is 100% ban-proof with unofficial linking. The safest option is Ban-safe mode, a short session, and stopping if WhatsApp warns you. Do not promise zero risk.</p>
+            <label><input type="checkbox" id="rawExp"> Experiment: raw animated formats — <em>test account only</em>, off by default</label>
+            <p class="gif-burst-warn" id="rawWarn" style="display:none">Raw-format experiment: test account only. It sends formats WhatsApp may refuse, so it is off by default.</p>
           </div>
         </div>
       </div>
@@ -953,6 +955,8 @@
       if (!uploadedFile) { showFormError('Please select an image first.'); return; }
       if (uploadedFile.size > MAX_UPLOAD_BYTES) { showFormError('File too large: ' + (uploadedFile.size / 1048576).toFixed(1) + ' MB. The limit is 10 MB.'); return; }
       if (dpType === 'gif' && uploadedFile.type !== 'image/gif') { showFormError('GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture.'); return; }
+      const pacingNow = document.querySelector('input[name="pacing"]:checked')?.value || 'safe';
+      if (dpType === 'gif' && pacingNow === 'burst' && !burstConfirmed) { showFormError('Burst needs confirmation: higher limit/ban risk — test account only, not main account. Choose Ban-safe, or select Burst again and confirm.'); return; }
 
       startLog('start pressed type=' + dpType + ' mode=' + connectMode + ' pacing=' + (document.querySelector('input[name="pacing"]:checked')?.value || 'safe') + ' raw=' + (document.getElementById('rawExp').checked ? 1 : 0) + ' bytes=' + uploadedFile.size);
       if (!socketId) {
@@ -982,6 +986,7 @@
         fd.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
         fd.append('socketId', socketId || '');
         fd.append('attemptId', attemptId);
+        fd.append('burstConfirm', burstConfirmed ? '1' : '0');
         return fd;
       };
 
@@ -1076,10 +1081,26 @@
       showGifSession(p);
     });
 
-    // Burst warning: shown only while Burst pacing is selected.
+    // Burst is never preselected. Choosing it needs an explicit confirmation; cancelling reverts to Ban-safe.
+    let burstConfirmed = false;
     document.addEventListener("change", (e) => {
-      if (e.target && e.target.name === "pacing") {
-        document.getElementById("burstWarn").style.display = e.target.value === "burst" ? "" : "none";
+      if (!e.target) return;
+      if (e.target.name === "pacing") {
+        if (e.target.value === "burst") {
+          const ok = window.confirm("Higher limit/ban risk — test account only, not main account.\n\nBurst changes the picture about every 3 seconds, 4 times, then pauses about 75 seconds. If WhatsApp limits it, it falls back to Ban-safe once and stops on the second limit.\n\nUse Burst only on a test account. Continue with Burst?");
+          if (!ok) {
+            document.querySelector('input[name="pacing"][value="safe"]').checked = true;
+            burstConfirmed = false;
+          } else {
+            burstConfirmed = true;
+          }
+        } else {
+          burstConfirmed = false;
+        }
+        document.getElementById("burstWarn").style.display = document.querySelector('input[name="pacing"]:checked').value === "burst" ? "" : "none";
+      }
+      if (e.target.id === "rawExp") {
+        document.getElementById("rawWarn").style.display = e.target.checked ? "" : "none";
       }
     });
     // Proof log: the server sends the full text when a GIF session ends (success, stop, or failure after the loop).

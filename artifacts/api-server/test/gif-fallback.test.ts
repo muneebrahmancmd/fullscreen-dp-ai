@@ -217,7 +217,7 @@ test("pacing: base cadence is 15 s between changes", async () => {
   assert.ok(gaps.every((g) => g === 15_000), "all gaps 15000 ms: " + gaps.slice(0, 6).join(","));
 });
 
-test("pacing invariant (worst case): every upload rate-limited after frame 2 → never more than 5 attempts in any 60 s window, all gaps ≥ 15 s, 600 s session", async () => {
+test("pacing invariant (worst case): every upload rate-limited after frame 2 → never more than 5 attempts in any 60 s window, all gaps ≥ 15 s, auto-stop at 3rd rate-overlimit", async () => {
   const { sock, outcome, sent } = await run((n) => (n >= 3 ? "rate-overlimit" : "ok"));
   assert.equal(outcome.ok, true);
   const t = sock.times;
@@ -227,8 +227,9 @@ test("pacing invariant (worst case): every upload rate-limited after frame 2 →
     assert.ok(inWindow <= MAX_ATTEMPTS_PER_60S, "window from attempt " + i + " has " + inWindow + " attempts (max " + MAX_ATTEMPTS_PER_60S + ")");
   }
   const s = successOf(sent);
-  assert.equal(s.sessionSeconds, 600, "session runs the full 600 s");
-  assert.ok(s.rateLimits > 3, "rate limits were hit and paced");
+  // Ban-safe auto-stop: the session ends at the 3rd rate-overlimit (then unlinks), never runs past 600 s.
+  assert.equal(s.rateLimits, 3, "stops at the 3rd rate-overlimit");
+  assert.ok(s.sessionSeconds <= 600, "session never exceeds 600 s");
 });
 
 test("rate-overlimit adaptive pacing: hold the SAME frame 60 s, then 120 s, then resume at 15 s", async () => {

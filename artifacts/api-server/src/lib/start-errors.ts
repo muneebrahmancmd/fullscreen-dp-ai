@@ -12,7 +12,8 @@ export type StartErrorCode =
   | "not-gif"
   | "bad-dp-type"
   | "missing-socket"
-  | "bad-phone";
+  | "bad-phone"
+  | "burst-not-confirmed";
 
 export interface StartError {
   error: string;
@@ -46,6 +47,10 @@ export const START_ERRORS = {
   badDpType: (): StartError => ({
     code: "bad-dp-type",
     error: "Unknown DP type. Choose Picture or GIF.",
+  }),
+  burstNotConfirmed: (): StartError => ({
+    code: "burst-not-confirmed",
+    error: "Burst needs confirmation: higher limit/ban risk — test account only, not main account. Choose Ban-safe, or confirm Burst on your test account.",
   }),
   missingSocket: (): StartError => ({
     code: "missing-socket",

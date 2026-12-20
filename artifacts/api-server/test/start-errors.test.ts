@@ -41,3 +41,15 @@ test("formatMb rounds to one decimal", () => {
   assert.equal(formatMb(10 * 1024 * 1024), "10 MB");
   assert.equal(formatMb(5.5 * 1024 * 1024), "5.5 MB");
 });
+
+test("burst without confirmation has its own code and the test-account warning", () => {
+  const e = START_ERRORS.burstNotConfirmed();
+  assert.equal(e.code, "burst-not-confirmed");
+  assert.match(e.error, /test account only, not main account/);
+});
+
+test("ban-safe mode auto-stops after 3 rate-overlimits; burst after 2", async () => {
+  const { SAFE_MAX_RATE_LIMITS, BURST_MAX_RATE_LIMITS } = await import("../src/lib/dp-proof.js");
+  assert.equal(SAFE_MAX_RATE_LIMITS, 3);
+  assert.equal(BURST_MAX_RATE_LIMITS, 2);
+});
