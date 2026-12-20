@@ -8,7 +8,7 @@ import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
-import { processGifDp, isGifBuffer, GifDpError, type GifDpResult } from "./gif-dp.js";
+import { processGifDp, isGifBuffer, GifDpError, extractFrameJpegs, buildAnimatedWebp, frameIntervalMs, FRAME_JPEG_LADDER, WEBP_LADDER, GIF_MAX_BYTES, type GifDpResult } from "./gif-dp.js";
 
 /**
  * WhatsApp linking over the WhatsApp Multi-Device WebSocket protocol (Baileys). No browser.
@@ -419,56 +419,160 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
   };
 
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
-  /** GIF mode: raw profile IQ with the animated GIF (+ first-frame preview), verify, unlink. */
+  /**
+   * GIF mode fallback ladder. Each route is tried in order until WhatsApp accepts one:
+   *   1. gif            animated GIF as-is (WhatsApp rejected this live: kept first, logged)
+   *   2. animated-webp  animated WebP, 9:16, GIF timing
+   *   3. frame-cycle    JPEG frames set one after another (~1 s apart), then back to frame 1
+   *   4. static-fallback single best frame as JPEG. Only if everything above was refused; reported as static.
+   * Every IQ is logged with method, format, size, bytes, timestamp and WhatsApp's response.
+   */
   const finishGifLink = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
-    log("gif dp: uploading animated picture", { bytes: gif.gif.length, frames: gif.frames, width: gif.width, height: gif.height, durationMs: gif.durationMs });
-    let lastErr: unknown = null;
-    for (let i = 1; i <= 3; i++) {
-      try {
-        if (!sock.query) throw new Error("socket cannot send the profile IQ");
-        await sock.query({
-          tag: "iq",
-          attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" },
-          content: [
-            { tag: "picture", attrs: { type: "image" }, content: gif.gif },
-            { tag: "picture", attrs: { type: "preview" }, content: gif.preview },
-          ],
-        });
-        lastErr = null;
-        break;
-      } catch (err) {
-        lastErr = err;
-        const msg = String(err instanceof Error ? err.message : err);
-        log("gif dp upload attempt failed", { attempt: i, err: msg.slice(0, 160) });
-        if (/not-acceptable/.test(msg)) break; // WhatsApp refused this file: retrying the same bytes will not help
-        if (i < 3) await sleep(1200 * i);
+    log("gif dp: starting fallback ladder", { bytes: gif.gif.length, frames: gif.frames, width: gif.width, height: gif.height, durationMs: gif.durationMs });
+    const ROUTES = ["gif", "animated-webp", "frame-cycle", "static-fallback"] as const;
+    type GifMethod = (typeof ROUTES)[number];
+    const LABEL: Record<GifMethod, string> = {
+      gif: "animated GIF",
+      "animated-webp": "animated WebP",
+      "frame-cycle": "frame cycling (JPEG frames)",
+      "static-fallback": "static fallback (single frame)",
+    };
+
+    /** One profile-picture IQ with retries for transient errors. not-acceptable is final for these bytes. */
+    const uploadImage = async (image: Buffer, meta: { method: GifMethod; format: string; width: number; height: number; frames: number; step?: string }): Promise<boolean> => {
+      if (!sock.query) throw new Error("socket cannot send the profile IQ");
+      for (let i = 1; i <= 3; i++) {
+        try {
+          await sock.query({
+            tag: "iq",
+            attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" },
+            content: [
+              { tag: "picture", attrs: { type: "image" }, content: image },
+              { tag: "picture", attrs: { type: "preview" }, content: gif.preview },
+            ],
+          });
+          log("DP attempt accepted", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, result: "accepted" });
+          return true;
+        } catch (err) {
+          const msg = String(err instanceof Error ? err.message : err).slice(0, 160);
+          const notAcceptable = /not-acceptable/.test(msg);
+          log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, result: notAcceptable ? "not-acceptable" : "error", whatsappResponse: msg });
+          if (notAcceptable) return false;
+          if (i < 3) await sleep(1200 * i);
+        }
+      }
+      return false;
+    };
+
+    const status = (method: GifMethod, n: number) =>
+      emit("status", { message: `Trying ${LABEL[method]} (method ${n} of ${ROUTES.length})…`, elapsedMs: 0 });
+
+    let winner: GifMethod | null = null;
+    let frameCount = gif.frames;
+
+    // 1. animated GIF
+    status("gif", 1);
+    if (await uploadImage(gif.gif, { method: "gif", format: "gif", width: gif.width, height: gif.height, frames: gif.frames })) winner = "gif";
+
+    // 2. animated WebP
+    if (!winner) {
+      status("animated-webp", 2);
+      for (const size of WEBP_LADDER) {
+        try {
+          const webp = await buildAnimatedWebp(gif.source, gif.keep, gif.keptDelays, size.width, size.height);
+          if (webp.length > GIF_MAX_BYTES) {
+            log("DP attempt skipped", { ts: new Date().toISOString(), method: "animated-webp", width: size.width, height: size.height, bytes: webp.length, result: "skipped-too-large" });
+            continue;
+          }
+          if (await uploadImage(webp, { method: "animated-webp", format: "webp", width: size.width, height: size.height, frames: gif.keep })) {
+            winner = "animated-webp";
+            break;
+          }
+        } catch (err) {
+          log("DP route error", { method: "animated-webp", width: size.width, err: String(err).slice(0, 160) });
+        }
       }
     }
-    if (lastErr) {
-      const msg = String(lastErr instanceof Error ? lastErr.message : lastErr).slice(0, 160);
-      await unlink(sock, "gif_failed");
-      throw new WaFlowError("profile_failed", /not-acceptable/.test(msg) ? "WhatsApp rejected the GIF file (not-acceptable)" : msg);
+
+    // 3. frame cycling: successive JPEG frames, one pass, then back to frame 1
+    if (!winner) {
+      status("frame-cycle", 3);
+      for (const size of FRAME_JPEG_LADDER) {
+        try {
+          const frames = await extractFrameJpegs(gif.source, gif.keep, size.width, size.height);
+          const meta = (i: number) => ({ method: "frame-cycle" as const, format: "jpeg", width: size.width, height: size.height, frames: frames.length, frame: i + 1 });
+          if (!(await uploadImage(frames[0]!, meta(0)))) continue; // this size refused on the first frame: try the next size
+          let ok = true;
+          for (let i = 1; i < frames.length && ok; i++) {
+            await sleep(frameIntervalMs(gif.keptDelays[i - 1] ?? 1000));
+            ok = await uploadImage(frames[i]!, meta(i));
+          }
+          if (ok) {
+            await sleep(frameIntervalMs(gif.keptDelays[frames.length - 1] ?? 1000));
+            ok = await uploadImage(frames[0]!, meta(0));
+          }
+          if (ok) {
+            frameCount = frames.length;
+            winner = "frame-cycle";
+            log("frame-cycle complete", { frames: frames.length, width: size.width, height: size.height, intervalsMs: gif.keptDelays.map(frameIntervalMs) });
+          } else {
+            log("frame-cycle interrupted; falling through to static fallback", { width: size.width, height: size.height });
+          }
+          break;
+        } catch (err) {
+          log("DP route error", { method: "frame-cycle", width: size.width, err: String(err).slice(0, 160) });
+        }
+      }
     }
+
+    // 4. static fallback: one best frame as HD JPEG (reported as static to the user)
+    if (!winner) {
+      status("static-fallback", 4);
+      for (const size of FRAME_JPEG_LADDER) {
+        try {
+          const [frame0] = await extractFrameJpegs(gif.source, 1, size.width, size.height);
+          if (await uploadImage(frame0!, { method: "static-fallback", format: "jpeg", width: size.width, height: size.height, frames: 1 })) {
+            winner = "static-fallback";
+            frameCount = 1;
+            break;
+          }
+        } catch (err) {
+          log("DP route error", { method: "static-fallback", width: size.width, err: String(err).slice(0, 160) });
+        }
+      }
+    }
+
+    if (!winner) {
+      log("DP failed: every GIF route was refused", { tried: ROUTES.join(",") });
+      await unlink(sock, "gif_failed");
+      throw new WaFlowError("profile_failed", "WhatsApp did not accept any GIF-based picture (animated GIF, animated WebP, frame cycling or static frame)");
+    }
+
     emit("step", { index: 4, status: "done" });
-    log("DP set", { at: new Date().toISOString(), dpType: "gif" });
+    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: winner });
 
     // Give WhatsApp a moment to publish the new picture, then see what it actually stored.
     await sleep(3000);
     const stored = await (o.verifyStoredPicture ?? verifyStoredPicture)(sock, jid);
-    log("gif dp: stored picture check", { animated: stored.animated, format: stored.format, frames: stored.frames });
+    log("gif dp: stored picture check", { method: winner, animated: stored.animated, format: stored.format, frames: stored.frames });
 
+    const how =
+      winner === "gif" ? "as an animated GIF" :
+      winner === "animated-webp" ? "as an animated WebP" :
+      winner === "frame-cycle" ? `by cycling ${frameCount} frames (one pass, about ${Math.round(gif.durationMs / 1000)} s, then frame 1)` :
+      "as a STATIC fallback: one frame only. Animation was not accepted by WhatsApp.";
     try {
       await withTimeout(sock.sendMessage(jid, {
-        text: "✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set successfully.\n\nThis device will now be unlinked automatically from WhatsApp. No manual removal needed.",
+        text: `✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set ${how}.\n\nThis device will now be unlinked automatically from WhatsApp. No manual removal needed.`,
       }), CONFIRM_MESSAGE_TIMEOUT_MS, "sendMessage");
     } catch {
       /* confirmation is a bonus */
     }
-    await unlink(sock, "dp_set_success_gif");
+    await unlink(sock, `dp_set_success_gif_${winner}`);
     if (terminating) return;
     emit("step", { index: 5, status: "done" });
-    emit("success", { dpType: "gif", animated: stored.animated, storedFormat: stored.format, frames: stored.frames });
-    log("success: DP set and auto-unlink finished (gif)");
+    emit("success", { dpType: "gif", method: winner, methodLabel: LABEL[winner], animated: stored.animated, storedFormat: stored.format, frames: frameCount, static: winner === "static-fallback" });
+    log("success: DP set and auto-unlink finished (gif)", { method: winner });
   };
 
   const finishLink = async (sock: LinkSocket): Promise<void> => { paired = true; clearTimers(); log("DP flow finishing: approval/start timers cleared so a timeout cannot interrupt auto-unlink");

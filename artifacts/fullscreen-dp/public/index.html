@@ -836,9 +836,11 @@
     function showGifNote(p) {
       const el = document.getElementById('gifNote');
       if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
-      if (p.animated === true) el.textContent = 'Animated GIF set: WhatsApp stored all ' + p.frames + ' frames.';
-      else if (p.animated === false) el.textContent = 'WhatsApp stored only a still frame of your GIF, so the animation is not shown on your profile.';
-      else el.textContent = 'GIF uploaded. Could not confirm the animation on WhatsApp yet; check your profile.';
+      if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
+      else if (p.method === 'animated-webp') el.textContent = 'Method: animated WebP (accepted by WhatsApp). Open your profile to see whether it animates.';
+      else if (p.method === 'frame-cycle') el.textContent = 'Method: frame cycling. Your ' + p.frames + ' GIF frames were set one after another, then back to frame 1. Viewers see the change only when they reload your picture.';
+      else if (p.method === 'static-fallback') el.textContent = 'Method: STATIC fallback. WhatsApp refused every animated format, so your profile shows one frame only.';
+      else el.textContent = 'GIF set.';
       el.style.display = 'block';
     }
 

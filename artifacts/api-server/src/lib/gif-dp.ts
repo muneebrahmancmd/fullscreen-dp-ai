@@ -43,6 +43,51 @@ export interface GifDpResult {
   sourceFrames: number;
   sourceDurationMs: number;
   warnings: string[];
+  /** Fallback routes need the original frames: raw source GIF, kept frame count, kept delays (ms). */
+  source: Buffer;
+  keep: number;
+  keptDelays: number[];
+}
+
+/** Frame-cycling / static JPEG sizes (9:16), largest first. Same proven sizes as the picture route. */
+export const FRAME_JPEG_LADDER: ReadonlyArray<{ width: number; height: number }> = [
+  { width: 1080, height: 1920 },
+  { width: 405, height: 720 },
+];
+/** Animated WebP sizes (9:16), largest first. */
+export const WEBP_LADDER: ReadonlyArray<{ width: number; height: number }> = [
+  { width: 540, height: 960 },
+  { width: 360, height: 640 },
+];
+/** Frame-cycling: time between frame updates, taken from the GIF frame delay and clamped to this range. */
+export const FRAME_INTERVAL_MIN_MS = 700;
+export const FRAME_INTERVAL_MAX_MS = 1000;
+
+/** Letterboxed 9:16 frames as JPEG, in GIF order. One buffer per kept frame. */
+export async function extractFrameJpegs(source: Buffer, keep: number, width: number, height: number): Promise<Buffer[]> {
+  const out: Buffer[] = [];
+  for (let i = 0; i < keep; i++) {
+    out.push(
+      await sharp(source, { page: i })
+        .resize(width, height, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 1 } })
+        .jpeg({ quality: 95, chromaSubsampling: "4:2:0" })
+        .toBuffer(),
+    );
+  }
+  return out;
+}
+
+/** Animated WebP of the kept frames with the GIF's own timing (9:16 letterbox). */
+export async function buildAnimatedWebp(source: Buffer, keep: number, delays: number[], width: number, height: number): Promise<Buffer> {
+  return sharp(source, { animated: true, pages: keep })
+    .resize(width, height, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 1 } })
+    .webp({ delay: delays, loop: 0, quality: 90, effort: 4 })
+    .toBuffer();
+}
+
+/** Frame-cycling interval for one frame: its GIF delay clamped to 700–1000 ms. */
+export function frameIntervalMs(delayMs: number): number {
+  return Math.min(FRAME_INTERVAL_MAX_MS, Math.max(FRAME_INTERVAL_MIN_MS, delayMs));
 }
 
 /** GIF87a / GIF89a magic bytes. */
@@ -130,5 +175,8 @@ export async function processGifDp(filePath: string): Promise<GifDpResult> {
     sourceFrames,
     sourceDurationMs,
     warnings,
+    source: input,
+    keep,
+    keptDelays,
   };
 }
