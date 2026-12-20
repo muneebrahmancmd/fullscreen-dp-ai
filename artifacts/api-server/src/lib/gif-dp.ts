@@ -60,8 +60,6 @@ export const WEBP_LADDER: ReadonlyArray<{ width: number; height: number }> = [
   { width: 360, height: 640 },
 ];
 /** Frame-cycling: time between frame updates, taken from the GIF frame delay and clamped to this range. */
-export const FRAME_INTERVAL_MIN_MS = 700;
-export const FRAME_INTERVAL_MAX_MS = 1000;
 
 /** Letterboxed 9:16 frames as JPEG, in GIF order. One buffer per kept frame. */
 export async function extractFrameJpegs(source: Buffer, keep: number, width: number, height: number): Promise<Buffer[]> {
@@ -85,18 +83,29 @@ export async function buildAnimatedWebp(source: Buffer, keep: number, delays: nu
     .toBuffer();
 }
 
-/** Frame cycling (live-tested): at most 4 DP changes, at least 2 s apart, 405×720 is the size WhatsApp accepted. */
-export const FRAME_CYCLE_MAX_FRAMES = 4;
-export const FRAME_CYCLE_INTERVAL_MS = 2000;
+/** Animated route = a live frame loop. 405×720 is the size WhatsApp accepted (live). */
 export const FRAME_CYCLE_SIZE: { width: number; height: number } = { width: 405, height: 720 };
-/** Wait once after a rate-overlimit with nothing accepted, then try the static frame. */
-export const RATE_LIMIT_BACKOFF_MS = 10_000;
+/** Frames sampled evenly from the GIF for the loop. */
+export const GIF_LOOP_FRAMES = 10;
+/** Loop interval: start 2750 ms (2500–3000), +250 ms after each rate limit, capped at 4000 ms. */
+export const LOOP_INTERVAL_START_MS = 2750;
+export const LOOP_INTERVAL_MAX_MS = 4000;
+export const LOOP_INTERVAL_STEP_MS = 250;
+/** On rate-overlimit the loop pauses this long, then resumes on the same frame. */
+export const RATE_LIMIT_PAUSE_MS = 20_000;
+/** A live session lasts 150 s by default (at least 120 s), and can never exceed 10 minutes. */
+export const GIF_SESSION_MS = 150_000;
+export const GIF_SESSION_MAX_MS = 600_000;
+/** Three refused frames in a row end the session. */
+export const LOOP_MAX_CONSECUTIVE_REFUSALS = 3;
+/** Wait once after a rate-overlimit before the first frame, when nothing has been accepted yet. */
+export const RATE_LIMIT_BACKOFF_MS = 20_000;
 /** Hard limits so the GIF flow can never hang. */
 export const GIF_UPLOAD_TIMEOUT_MS = 15_000;
 export const GIF_LADDER_BUDGET_MS = 90_000;
 
 /** Evenly spread page indices across the kept frames (max `max`, first and last included). Pure. */
-export function sampledIndices(keep: number, max: number = FRAME_CYCLE_MAX_FRAMES): number[] {
+export function sampledIndices(keep: number, max: number = GIF_LOOP_FRAMES): number[] {
   if (keep <= 0) return [];
   if (keep <= max) return Array.from({ length: keep }, (_, i) => i);
   const out: number[] = [];
@@ -121,10 +130,6 @@ export async function extractSampledFrames(source: Buffer, indices: number[], wi
   return out;
 }
 
-/** Frame-cycling interval for one frame: its GIF delay clamped to 700–1000 ms. */
-export function frameIntervalMs(delayMs: number): number {
-  return Math.min(FRAME_INTERVAL_MAX_MS, Math.max(FRAME_INTERVAL_MIN_MS, delayMs));
-}
 
 /** GIF87a / GIF89a magic bytes. */
 export function isGifBuffer(buf: Buffer): boolean {

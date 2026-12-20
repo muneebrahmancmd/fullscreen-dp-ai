@@ -7,7 +7,7 @@ import { fileURLToPath } from "url";
 import { createServer } from "http";
 import { randomBytes } from "crypto";
 import { Server as SocketIOServer } from "socket.io";
-import { cancelWhatsAppFlow } from "./lib/whatsapp.js";
+import { cancelWhatsAppFlow, stopGifSession } from "./lib/whatsapp.js";
 import pinoHttp from "pino-http";
 import { logger } from "./lib/logger.js";
 import { setupPassport } from "./lib/passport.js";
@@ -54,6 +54,10 @@ io.on("connection", (socket) => {
   // tear down this socket's WhatsApp browser so nothing leaks or keeps running.
   socket.on("cancel", () => {
     void cancelWhatsAppFlow(socket.id);
+  });
+  // Stop button during the live GIF loop: ends the session, then the device is unlinked.
+  socket.on("gif-stop", () => {
+    stopGifSession(socket.id);
   });
   socket.on("disconnect", () => {
     logger.info({ socketId: socket.id }, "Socket disconnected");
