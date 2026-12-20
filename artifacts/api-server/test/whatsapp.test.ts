@@ -350,8 +350,8 @@ test("cancel rejects with cancelled and ends the socket", async () => {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-test("phone/code/JID helpers", () => {
-  assert.equal(formatPairingCode("abcd1234"), "ABCD-1234");
+test("cancel after pairing auto-unlinks the companion device (logout, not just end)", async () => { const h = harness(); const a = startLinkAttempt(baseOpts(h, "qr")); await tick(); h.socks[0].emit("connection.update", { isNewLogin: true }); const rejection = assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "cancelled"); await a.cancel(); await rejection; assert.equal(h.socks[0].logoutCalls, 1, "cancel after pairing must call sock.logout() so no manual unlink is needed"); }); test("approval timeout after pairing auto-unlinks the companion device", async () => { const h = harness(); const a = startLinkAttempt(baseOpts(h, "qr", { approvalBudgetMs: 30 })); await tick(); h.socks[0].emit("connection.update", { connection: "connecting", qr: "2@ref,k==" }); h.socks[0].emit("connection.update", { isNewLogin: true }); await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "timeout"); assert.equal(h.socks[0].logoutCalls, 1, "timeout after pairing must call sock.logout()"); }); test("auto-unlink retries sock.logout() once if the first attempt fails", async () => { const h = harness(); const a = startLinkAttempt(baseOpts(h, "qr")); await tick(); let calls = 0; h.socks[0].logout = async () => { calls++; h.socks[0].logoutCalls++; if (calls === 1) throw new Error("logout query failed"); h.socks[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 401 } } } }); }; h.socks[0].emit("connection.update", { connection: "open" }); await a.done; assert.equal(h.socks[0].logoutCalls, 2, "logout is retried once before giving up"); });
+  test("phone/code/JID helpers", () => { assert.equal(formatPairingCode("abcd1234"), "ABCD-1234");
   assert.equal(selfJid("923001234567:12@s.whatsapp.net"), "923001234567@s.whatsapp.net");
   assert.equal(maskPhone("923001234567"), "•••4567");
   assert.equal(backoffMs(1), 1000);
