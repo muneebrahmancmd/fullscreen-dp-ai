@@ -148,7 +148,7 @@ export interface LinkAttemptOptions {
   mode: PairMode;
   /** Digits only with country code (validated by normalizePhone). Required for pairing mode. */
   phone?: string;
-  /** 9:16 up to 2160x3840, full picture, blurred fill, quality 100; uploaded as the profile picture. */
+  /** 9:16 up to 2160x3840, full picture, edge-extension fill, never blur, quality 100; uploaded as the profile picture. */
   image: Buffer;
   /** Fresh per attempt: DATA_DIR/baileys_auth/session-<socketId>. */
   authDir: string;
@@ -584,11 +584,11 @@ export async function cancelWhatsAppFlow(socketId: string): Promise<void> {
   logger.info({ socketId }, "[whatsapp] flow cancelled");
 }
 
-// ── Image processing: 9:16 up to 2160x3840, full picture, blurred fill, quality 100 (no crop, no downscale) ──
+// ── Image processing: 9:16 up to 2160x3840, full picture, edge-extension fill, never blur, quality 100 (no crop, no downscale) ──
 
 export async function processProfileImage(filePath: string): Promise<Buffer> {
-  const input = await fs.promises.readFile(filePath); const srcMeta = await sharp(input).metadata(); if (srcMeta.width && srcMeta.height && Math.abs(srcMeta.width / srcMeta.height - 9 / 16) < 0.01 && (srcMeta.format === "jpeg" || srcMeta.format === "png") && (!srcMeta.orientation || srcMeta.orientation === 1)) { logger.info({ width: srcMeta.width, height: srcMeta.height, bytes: input.length, format: srcMeta.format }, "[whatsapp] profile image original bytes passthrough 9:16 zero-compression"); return input; } const out = await sharp(input).rotate().resize(PROFILE_IMAGE_WIDTH, PROFILE_IMAGE_HEIGHT, { fit: "cover", position: "attention", kernel: "lanczos3" }).sharpen({ sigma: 1 }).jpeg({ quality: 100, chromaSubsampling: "4:4:4" }).toBuffer(); /* cover-fill whole 9:16 frame, no blurred bars */ const meta = await sharp(out).metadata(); logger.info({ width: meta.width, height: meta.height, bytes: out.length }, "[whatsapp] profile image processed 9:16 cover-fill no-blur"); if (out.length > 4000000) { const capped = await sharp(out).resize(1440, 2560, { kernel: "lanczos3" }).jpeg({ quality: 100, chromaSubsampling: "4:4:4" }).toBuffer(); logger.info({ width: 1440, height: 2560, bytes: capped.length }, "[whatsapp] profile image capped at 1440x2560 q100 for WhatsApp stanza size"); return capped; } return out;
-    // 2160x3840 (9:16 4K): blurred cover background + full photo fitted inside (Lanczos upscale, light sharpen), centred; no part cropped. WhatsApp may still compress server-side.
+  const input = await fs.promises.readFile(filePath); const srcMeta = await sharp(input).metadata(); if (srcMeta.width && srcMeta.height && Math.abs(srcMeta.width / srcMeta.height - 9 / 16) < 0.01 && (srcMeta.format === "jpeg" || srcMeta.format === "png") && (!srcMeta.orientation || srcMeta.orientation === 1)) { logger.info({ width: srcMeta.width, height: srcMeta.height, bytes: input.length, format: srcMeta.format }, "[whatsapp] profile image original bytes passthrough 9:16 zero-compression"); return input; } const fitted=await sharp(input).rotate().resize(PROFILE_IMAGE_WIDTH,PROFILE_IMAGE_HEIGHT,{fit:"inside",kernel:"lanczos3",withoutEnlargement:false}).png().toBuffer({resolveWithObject:true});const dx=Math.max(0,PROFILE_IMAGE_WIDTH-fitted.info.width);const dy=Math.max(0,PROFILE_IMAGE_HEIGHT-fitted.info.height);const out=await sharp(fitted.data).extend({left:Math.floor(dx/2),right:dx-Math.floor(dx/2),top:Math.floor(dy/2),bottom:dy-Math.floor(dy/2),extendWith:"copy"}).sharpen({sigma:1}).jpeg({quality:100,chromaSubsampling:"4:4:4"}).toBuffer(); /* full image inside 9:16 frame, edge-copy extension, never blur, no crop */ const meta = await sharp(out).metadata(); logger.info({ width: meta.width, height: meta.height, bytes: out.length }, "[whatsapp] profile image processed 9:16 full-image edge-extension never-blur no-crop"); if (out.length > 4000000) { const capped = await sharp(out).resize(1440, 2560, { kernel: "lanczos3" }).jpeg({ quality: 100, chromaSubsampling: "4:4:4" }).toBuffer(); logger.info({ width: 1440, height: 2560, bytes: capped.length }, "[whatsapp] profile image capped at 1440x2560 q100 for WhatsApp stanza size"); return capped; } return out;
+    // 2160x3840 (9:16 4K): full photo fitted inside (Replit contain method) + edge-copy extension, never blur, no crop (Lanczos upscale, light sharpen), centred; no part cropped. WhatsApp may still compress server-side.
     // final encode: JPEG quality 100, 4:4:4 chroma; original 9:16 bytes pass through untouched above
 }
 
