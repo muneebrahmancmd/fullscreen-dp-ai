@@ -1,47 +1,88 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Fullscreen DP AI — Enter Access Code</title>
-<link rel="preconnect" href="https://fonts.googleapis.com" />
-<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
-<style>
-  body{font-family:'DM Mono',monospace;background:#0a0a0a;color:#f5f5f5;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
-  .card{max-width:380px;width:90%;text-align:center;padding:2rem;border:1px solid #333;border-radius:16px}
-  h1{font-family:'Syne',sans-serif}
-  input{width:100%;box-sizing:border-box;padding:.8rem;border-radius:8px;border:1px solid #444;background:#111;color:#fff;font-family:inherit;margin:1rem 0}
-  button{width:100%;padding:.8rem;border:0;border-radius:8px;background:#fff;color:#000;font-family:inherit;font-weight:700;cursor:pointer}
-  #err{color:#ff6b6b;min-height:1.2em}
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fullscreen DP AI — Access Code</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #000; color: #fff; font-family: 'Syne', sans-serif;
+      min-height: 100vh; display: flex; flex-direction: column;
+      align-items: center; justify-content: center;
+    }
+    .card {
+      width: 100%; max-width: 380px; padding: 2.5rem 2rem;
+      display: flex; flex-direction: column; align-items: center;
+      gap: 1rem; text-align: center;
+    }
+    h1 { font-size: clamp(1.8rem, 7vw, 2.4rem); font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
+    .desc { font-size: 0.85rem; color: rgba(255,255,255,0.35); line-height: 1.5; }
+    .field-label {
+      font-family: 'DM Mono', monospace; font-size: 0.65rem; letter-spacing: 0.08em;
+      text-transform: uppercase; color: rgba(255,255,255,0.4); align-self: flex-start;
+    }
+    input[type="password"], input[type="text"] {
+      width: 100%; background: rgba(255,255,255,0.04);
+      border: 0.5px solid rgba(255,255,255,0.15); border-radius: 10px;
+      padding: 0.85rem 1rem; color: #fff; font-family: 'DM Mono', monospace;
+      font-size: 0.95rem; outline: none;
+    }
+    input:focus { border-color: rgba(255,255,255,0.45); }
+    .verify-btn {
+      width: 100%; background: #fff; color: #111; border: none; cursor: pointer;
+      font-family: 'Syne', sans-serif; font-weight: 700; font-size: 0.95rem;
+      padding: 0.85rem 1.75rem; border-radius: 999px; transition: opacity 0.2s;
+    }
+    .verify-btn:hover { opacity: 0.85; }
+    .error-msg { display: none; font-family: 'DM Mono', monospace; font-size: 0.75rem; color: #ff7b7b; }
+    .hint { font-size: 0.75rem; color: rgba(255,255,255,0.3); line-height: 1.6; }
+    .footer {
+      font-family: 'DM Mono', monospace; font-size: 0.65rem; color: rgba(255,255,255,0.2);
+      margin-top: 3rem; letter-spacing: 0.08em; text-transform: uppercase;
+    }
+    a { color: rgba(255,255,255,0.55); }
+  </style>
 </head>
 <body>
   <div class="card">
-    <h1>Enter Access Code</h1>
-    <p>Enter the access code to unlock Fullscreen DP AI.</p>
-    <input id="code" type="text" placeholder="Access code" autocomplete="off" />
-    <button id="go">Unlock</button>
-    <p id="err"></p>
+    <h1>Access Code</h1>
+    <p class="desc">You're signed in, but this account doesn't have access yet. Enter your access code — or wait for the admin to approve you.</p>
+    <form id="verifyForm" style="width:100%; display:flex; flex-direction:column; gap:1rem; align-items:stretch;">
+      <label class="field-label" for="codeInput">Access code</label>
+      <input type="text" id="codeInput" autocomplete="off" placeholder="Enter access code" required />
+      <p class="error-msg" id="errorMsg"></p>
+      <button type="submit" class="verify-btn">Unlock Fullscreen DP</button>
+    </form>
+    <p class="hint">No code yet? Sign up on the <a href="/login.html">login page</a> and the admin can approve you from the admin panel. <a href="/api/auth/logout">Logout</a></p>
   </div>
-<script>
-  document.getElementById('go').addEventListener('click', async () => {
-    const code = document.getElementById('code').value.trim();
-    const err = document.getElementById('err');
-    err.textContent = '';
-    try {
-      const r = await fetch('/api/verify-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
-      });
-      const data = await r.json().catch(() => ({}));
-      if (r.ok && data.success) { window.location.href = '/'; }
-      else { err.textContent = data.error || 'Invalid access code'; }
-    } catch { err.textContent = 'Network error, try again'; }
-  });
-  document.getElementById('code').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') document.getElementById('go').click();
-  });
-</script>
+  <p class="footer">Powered by Muneeb Rehman</p>
+  <script>
+    document.getElementById('verifyForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const code = document.getElementById('codeInput').value.trim();
+      const errEl = document.getElementById('errorMsg');
+      errEl.style.display = 'none';
+      try {
+        const res = await fetch('/api/verify-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          window.location.href = '/';
+          return;
+        }
+        throw new Error(data.error || 'Invalid access code');
+      } catch (err) {
+        errEl.textContent = err.message || 'Invalid access code';
+        errEl.style.display = 'block';
+      }
+    });
+  </script>
 </body>
 </html>

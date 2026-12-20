@@ -89,5 +89,16 @@
     </a>
   </div>
   <p class="footer">Powered by Muneeb Rehman</p>
+  <script>
+    // Shown when this deployment has no Google OAuth configured (?demo=1
+    // or DEMO_MODE). Explains the state instead of dead-ending visitors.
+    if (new URLSearchParams(location.search).get('demo') === '1') {
+      var note = document.createElement('p');
+      note.className = 'desc';
+      note.style.marginTop = '1rem';
+      note.textContent = 'Google login is not configured on this deployment yet. The admin can enable it with GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / APP_URL — or set DEMO_MODE=true for a public live demo.';
+      document.querySelector('.card').appendChild(note);
+    }
+  </script>
 </body>
 </html>

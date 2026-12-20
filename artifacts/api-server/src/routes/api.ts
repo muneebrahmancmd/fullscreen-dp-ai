@@ -3,14 +3,15 @@ import multer from "multer";
 import path from "path";
 import fs from "fs";
 import { Server as SocketIOServer } from "socket.io";
-import { getDb, User } from "../lib/db.js";
+import { getDb, getDataDir, User } from "../lib/db.js";
 import { isAdminUser } from "../lib/admin.js";
 import { sendAccessStatusNotification } from "../lib/email.js";
+import { isDemoMode, DEMO_USER } from "../lib/demo.js";
 import { processWhatsApp } from "../lib/whatsapp.js";
 
 const router = Router();
 
-const uploadsDir = path.join(process.cwd(), "uploads");
+const uploadsDir = path.join(getDataDir(), "uploads");
 if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 
 const storage = multer.diskStorage({
@@ -38,6 +39,10 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 }
 
 function requireActiveAccess(req: Request, res: Response, next: NextFunction): void {
+  if (isDemoMode()) {
+    next();
+    return;
+  }
   if (!req.user) {
     res.status(401).json({ error: "Not authenticated" });
     return;
@@ -55,6 +60,10 @@ export function setSocketIO(socketIO: SocketIOServer) {
 }
 
 router.get("/me", (req: Request, res: Response) => {
+  if (isDemoMode()) {
+    res.json(DEMO_USER);
+    return;
+  }
   if (!req.user) {
     res.status(401).json({ error: "Not authenticated" });
     return;

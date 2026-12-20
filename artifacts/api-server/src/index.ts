@@ -1,11 +1,9 @@
 import { httpServer } from "./app.js";
 import { logger } from "./lib/logger.js";
 
-const rawPort = process.env["PORT"];
-
-if (!rawPort) {
-  throw new Error("PORT environment variable is required but was not provided.");
-}
+// Default 8080 (Dockerfile EXPOSE). Hosts inject PORT:
+// Render -> PORT env, Hugging Face -> 7860, local dev -> 8080.
+const rawPort = process.env["PORT"] || "8080";
 
 const port = Number(rawPort);
 
@@ -13,6 +11,6 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
-httpServer.listen(port, () => {
+httpServer.listen(port, "0.0.0.0", () => {
   logger.info({ port }, "Server listening");
 });

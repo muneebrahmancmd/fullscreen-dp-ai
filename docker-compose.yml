@@ -1,0 +1,25 @@
+# Self-host (Oracle Cloud Always Free VM, any VPS, local machine):
+#   cp .env.example .env   # fill values
+#   docker compose up -d --build
+# App: http://localhost:8080  (put Caddy/nginx + HTTPS in front for a public domain)
+services:
+  app:
+    build: .
+    container_name: fullscreen-dp-ai
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PORT=8080
+      - DATA_DIR=/data
+    ports:
+      - "8080:8080"
+    volumes:
+      # Persistent: db.json (users/access) + uploads survive restarts.
+      # WhatsApp auth (.wwebjs_auth) is intentionally ephemeral — the app
+      # wipes it before every pairing by design.
+      - dp-data:/data
+
+volumes:
+  dp-data:

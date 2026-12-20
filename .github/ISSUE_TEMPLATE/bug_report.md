@@ -1,22 +1,26 @@
 ---
 name: Bug report
-about: Report a problem with Fullscreen DP AI
+about: Something isn't working
 title: "[Bug] "
 labels: bug
 ---
 
-**Describe the bug**
-What happened?
+**What happened?**
+
+**What did you expect?**
 
 **Steps to reproduce**
 1.
 2.
 3.
 
-**Expected behaviour**
-What did you expect?
-
 **Environment**
-- OS / host:
-- Node version:
-- Browser:
+- Deployment: [ ] Live demo  [ ] Self-hosted (host: ___)
+- Browser / phone model:
+- WhatsApp number country code (e.g. +92) — **never post the full number or pairing codes**
+
+**Logs**
+Server logs with phone numbers/codes redacted.
+
+**Screenshots**
+If relevant.

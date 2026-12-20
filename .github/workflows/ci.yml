@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "true"
+    steps:
+      # v7/v6 actions run on Node 24 (matches Dockerfile node:24) — no
+      # Node 20 deprecation warnings.
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.15.0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      # The api-server "typecheck" script builds its referenced composite
+      # lib projects (lib/db, lib/api-zod) first, so this passes on a
+      # fresh clone with no prebuilt dist/ (fixes TS6305).
+      - name: Typecheck API server
+        run: pnpm --filter @workspace/api-server run typecheck
+      - name: Build API server
+        run: pnpm --filter @workspace/api-server run build
+      - name: "Smoke test (demo mode - pages, health, /api/me)"
+        run: |
+          cd artifacts/api-server
+          PORT=18080 DEMO_MODE=true node --enable-source-maps ./dist/index.mjs &
+          SRV=$!
+          trap "kill $SRV 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18080/api/healthz >/dev/null; then break; fi
+            sleep 2
+          done
+          # Health endpoint
+          curl -sf http://127.0.0.1:18080/api/healthz | grep -q '"status":"ok"'
+          # Pages serve real content (not 404)
+          curl -sf http://127.0.0.1:18080/ | grep -qi "Fullscreen DP"
+          curl -sf http://127.0.0.1:18080/login.html | grep -qi "Fullscreen DP"
+          curl -sf http://127.0.0.1:18080/verify.html | grep -qi "Access Code"
+          # Demo mode user
+          curl -sf http://127.0.0.1:18080/api/me | grep -q 'demo@fullscreen-dp-ai.local'
+          kill $SRV 2>/dev/null || true
+          trap - EXIT
+      - name: "Smoke test (no Google env - boots + auth gate)"
+        run: |
+          cd artifacts/api-server
+          # Deliberately NO GOOGLE_CLIENT_ID/SECRET/APP_URL and NO DEMO_MODE:
+          # server must boot (warn, not crash) and enforce the auth gate.
+          PORT=18081 node --enable-source-maps ./dist/index.mjs &
+          SRV=$!
+          trap "kill $SRV 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:18081/api/healthz >/dev/null; then break; fi
+            sleep 2
+          done
+          curl -sf http://127.0.0.1:18081/api/healthz | grep -q '"status":"ok"'
+          # Unauthenticated / redirects to login (auth bypass regression check)
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/)" = "302"
+          curl -s -o /dev/null -w '%{redirect_url}\n' http://127.0.0.1:18081/ | grep -q '/login.html'
+          # Google route without OAuth env redirects with explanation, no 500
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/auth/google)" = "302"
+          curl -s -o /dev/null -w '%{redirect_url}\n' http://127.0.0.1:18081/api/auth/google | grep -q 'demo=1'
+          # Verify page still served without auth
+          curl -sf http://127.0.0.1:18081/verify.html | grep -qi "Access Code"
+          kill $SRV 2>/dev/null || true
+          trap - EXIT

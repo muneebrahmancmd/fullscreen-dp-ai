@@ -3,6 +3,15 @@ import { Strategy as GoogleStrategy } from "passport-google-oauth20";
 import { getDb, User } from "./db.js";
 import { sendNewUserNotification } from "./email.js";
 import { isAdminUser } from "./admin.js";
+import { logger } from "./logger.js";
+
+export function isGoogleConfigured(): boolean {
+  return Boolean(
+    process.env["GOOGLE_CLIENT_ID"] &&
+      process.env["GOOGLE_CLIENT_SECRET"] &&
+      process.env["APP_URL"]
+  );
+}
 
 export function setupPassport(): void {
   const clientID = process.env["GOOGLE_CLIENT_ID"];
@@ -10,7 +19,13 @@ export function setupPassport(): void {
   const appUrl = process.env["APP_URL"];
 
   if (!clientID || !clientSecret || !appUrl) {
-    throw new Error("GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, and APP_URL are required");
+    // Don't crash the whole server: homepage + health + demo mode still
+    // work. Set GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / APP_URL to
+    // enable real Google login (see docs/DEPLOY.md).
+    logger.warn(
+      "Google OAuth not configured (GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET/APP_URL missing) — login disabled, DEMO_MODE still available"
+    );
+    return;
   }
 
   passport.use(

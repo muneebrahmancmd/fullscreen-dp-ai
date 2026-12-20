@@ -1,0 +1,16 @@
+# Railway config — one-click deploy alternative to Render.
+# Railway: New Project → Deploy from GitHub repo → this file is picked up
+# automatically (Docker builder + healthcheck). Set env vars in the
+# Railway dashboard: APP_URL (your *.up.railway.app URL or custom domain),
+# GOOGLE_CLIENT_ID/SECRET (optional), MASTER_ACCESS_CODE (your secret),
+# SESSION_SECRET, ADMIN_EMAIL, DEMO_MODE=true only for a public demo.
+# Railway injects PORT automatically.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "./Dockerfile"
+
+[deploy]
+healthcheckPath = "/api/healthz"
+healthcheckTimeout = 300
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 3

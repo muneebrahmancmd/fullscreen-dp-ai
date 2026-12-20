@@ -1,87 +1,122 @@
-# 🖼️ Fullscreen DP AI
+# Fullscreen DP AI
 
-**Set your WhatsApp profile picture in FULLSCREEN — no crop, no modded apps, free forever.**
+![Fullscreen DP AI — WhatsApp DP in full size, zero crop](docs/assets/hero-before-after.png)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+<div align="center">
+
+**Your WhatsApp DP, in full. No crop. No black bars. No modded apps.**
+
+[![CI](https://github.com/muneebrahmancmd/fullscreen-dp-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/muneebrahmancmd/fullscreen-dp-ai/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue.svg)](https://www.typescriptlang.org/)
-[![Stars](https://img.shields.io/github/stars/muneebrahmancmd/fullscreen-dp-ai?style=social)](https://github.com/muneebrahmancmd/fullscreen-dp-ai/stargazers)
+[![Node](https://img.shields.io/badge/Node-24-green.svg)](https://nodejs.org/)
+[![Stars](https://img.shields.io/github/stars/muneebrahmancmd/fullscreen-dp-ai?style=flat)](https://github.com/muneebrahmancmd/fullscreen-dp-ai/stargazers)
 
-**Live Demo:** https://fullscreen-dp-ai--munaseedance.replit.app
+**[Live Demo](https://fullscreen-dp-ai-production.up.railway.app)** · [Deploy your own in 3 min (free)](docs/DEPLOY.md) · [Report a bug](https://github.com/muneebrahmancmd/fullscreen-dp-ai/issues/new) · [Contributing](CONTRIBUTING.md)
 
-## The problem
+</div>
 
-WhatsApp crops every profile picture into a small square. Your full photo is lost.
+> **The problem:** WhatsApp crops every profile picture into a small square — your full photo is lost.
+> **The fix:** Fullscreen DP AI connects to WhatsApp with an 8-digit pairing code, processes your photo to a fullscreen 9:16 image, and sets it for you — exactly as you shot it.
+> **No scams, no fake/modded WhatsApp apps, no payment.** Official WhatsApp Web + open-source code you can audit.
 
-## The solution
+## ✨ Features
 
-Connect WhatsApp with a pairing code, upload your photo, and Fullscreen DP AI processes it to full 1080×1440 and sets it automatically — with live step-by-step progress. Your full picture, exactly the way you wanted it, without any scam tricks and without any modded or fake WhatsApp apps.
+- 📱 **Fullscreen 9:16 WhatsApp DP** — full photo shown when your DP is tapped, no square crop
+- 🔗 **8-digit pairing code** — no QR-scan hassle, links your number in seconds
+- 🖼️ **AI-grade image processing** — Sharp resizes your photo to 360×640 (fullscreen) + 96×96 (chat-list circle)
+- ⚡ **Real-time progress** — Socket.io step-by-step status while everything happens
+- 🔐 **Google login + access codes** — admin approval panel, grant/revoke per user
+- 📤 **"Made with" share card** — one-tap share to WhatsApp/X + star button after every successful DP set
+- 🆓 **$0 hosting** — live on Railway now; deploy free on Render/Railway (Docker), or self-host anywhere with the included `docker-compose.yml` (see [permanence plan](docs/PERMANENT-HOSTING.md))
 
-## Features
+## 🚀 Quick start
 
-- 📱 Fullscreen DP (1080×1440) without crop
-- 🔗 Pairing-code connect — no modded/fake WhatsApp apps
-- ⚡ Real-time progress via Socket.io
-- 🔐 Google OAuth login + access-code gate
-- 🖼️ View & download DPs in HD
-- 🐳 One-command Docker self-host, MIT licensed
+### 1. Use the live demo
+Open the [live demo](https://fullscreen-dp-ai-production.up.railway.app), upload a photo, enter your WhatsApp number, type the pairing code on your phone — done.
 
-## How it works
-
-1. Connect your WhatsApp to the agent in the app.
-2. Upload the picture you want as your profile picture.
-3. The agent sets it for you, fullscreen, without any crop.
-
-## Deploy your own (free)
+### 2. Deploy your own — free forever, no card
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/muneebrahmancmd/fullscreen-dp-ai)
 
-Or locally:
+> **Current live host: Railway** (this repo's `railway.toml` + Dockerfile auto-deploy on push to the branch). Render's button works too — note Render may ask for a $1 identity-verification charge on some accounts; Railway/GitHub login needs no card. Permanence after the Railway trial: **[docs/PERMANENT-HOSTING.md](docs/PERMANENT-HOSTING.md)**.
+
+One click, or follow the step-by-step in **[docs/DEPLOY.md](docs/DEPLOY.md)** (Railway / Render / Oracle VM / any VPS / local Docker — same Dockerfile everywhere).
+
+### 3. Run locally
 
 ```bash
 git clone https://github.com/muneebrahmancmd/fullscreen-dp-ai.git
 cd fullscreen-dp-ai
-pnpm install
-pnpm --filter @workspace/api-server run dev
+cp .env.example .env        # fill in your values
+corepack enable && corepack prepare pnpm@10.15.0 --activate
+PUPPETEER_SKIP_DOWNLOAD=true pnpm install --frozen-lockfile
+pnpm --filter @workspace/api-server run build
+cd artifacts/api-server && PORT=8080 node ./dist/index.mjs
+# → http://localhost:8080
 ```
 
-## Environment Variables
+> WhatsApp automation needs Chromium: on Debian/Ubuntu `apt install chromium`. In Docker it's included.
 
-Set these in your host's environment settings (Render, Replit, etc.) — never commit real values. See `.env.example` for the full list.
+## 🏗️ Architecture
 
-| Variable | Required | Purpose |
-| --- | --- | --- |
-| `PORT` | yes | Server port (8080) |
-| `APP_URL` | yes | Public URL, used for the Google OAuth callback |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | yes | Google login |
-| `SESSION_SECRET` | yes | Session signing (long random string) |
-| `MASTER_ACCESS_CODE` | yes | Access-code gate value |
-| `ADMIN_EMAIL` | no | Admin account email |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `NOTIFY_EMAIL` | no | Email notifications (skipped if unset) |
+Single Docker container — Express serves the frontend, API and WhatsApp agent from one origin (no CORS/proxy headaches, one OAuth callback):
 
-Deploy on Render with the included `render.yaml` (free Docker web service); secret values are entered in the Render dashboard, not in this repo.
+```
+Browser ──HTTPS──▶ Express (artifacts/api-server)
+                     ├─ static HTML        /  /login.html  /verify.html  /admin.html
+                     ├─ REST API           /api/me  /api/verify-code  /api/start
+                     ├─ Socket.io          /api/socket.io  (progress + pairing code)
+                     ├─ Google OAuth       /api/auth/google  (Passport)
+                     ├─ lowdb (JSON)       users + access flags  (DATA_DIR)
+                     └─ WhatsApp agent     whatsapp-web.js + Puppeteer + Sharp
+                          pairing code → setProfilePicture(fullscreen) → auto-logout
+```
 
-## Architecture
+Why one container and not serverless? The WhatsApp agent needs a persistent Chromium process and a live WebSocket session — Vercel/Netlify/Cloudflare functions can't run it. Full reasoning + free-tier comparison: **[docs/DEPLOY.md](docs/DEPLOY.md)**.
 
-- **API:** Express 5 + Socket.io 4 + Passport (Google OAuth), port 8080
-- **WhatsApp:** whatsapp-web.js + Puppeteer (system Chromium)
-- **Images:** Sharp (1080×1440 fit-contain)
-- **DB:** lowdb JSON · **Frontend:** plain HTML/CSS/JS served by the API server
-- **Monorepo:** pnpm workspaces, Node 24, TypeScript 5.9
+## 🔧 Configuration
 
-## FAQ
+| Variable | Required | Notes |
+|---|---|---|
+| `PORT` | auto | Injected by host; defaults to `8080` |
+| `APP_URL` | for Google login | Public URL, no trailing slash. OAuth callback = `$APP_URL/api/auth/google/callback` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | for Google login | [Google Cloud Console](https://console.cloud.google.com/apis/credentials) |
+| `SESSION_SECRET` | production | Long random string |
+| `MASTER_ACCESS_CODE` | access gate | Code users redeem on `/verify.html` |
+| `ADMIN_EMAIL` | admin | Auto-approved; manages users at `/admin.html` |
+| `DEMO_MODE` | demo only | `true` = public demo, no login gate. **Never on a private instance** |
+| `DATA_DIR` | optional | Writable dir for `db.json` + uploads (persistent volume) |
 
-**Is it free?** Yes — open source, self-hostable on free tiers.
-**Is my WhatsApp safe?** It uses the standard pairing-code flow; disconnect anytime from WhatsApp → Linked Devices.
-**Why does the free demo sleep?** Free hosts spin down when idle; first load may take ~30–60s.
+## 🗺️ Roadmap
 
-## Contributing
+- [ ] View & download anyone's DP in HD (no crop)
+- [ ] Blur-fill background instead of black bars (optional)
+- [ ] Multi-image / status-video maker
+- [ ] Docker Hub published image + `docker compose` one-liner
+- [ ] i18n (Urdu/Roman Urdu UI toggle)
 
-Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). If this helped you, a ⭐ star helps others find it.
+## ❓ FAQ
 
-## Author
+**Is this a modded/fake WhatsApp?**
+No. It uses the official WhatsApp Web protocol (`whatsapp-web.js`) with a pairing code — the same Linked Devices flow WhatsApp itself offers. It logs itself out right after setting your DP.
 
-**Muneeb Rehman** — https://github.com/muneebrahmancmd · Creative Developer from Pakistan
+**Is it free?**
+Yes — MIT-licensed code, and the included deployment runs on a $0 free tier. No premium plan, no ads.
 
-## License
+**Will my number get banned?**
+WhatsApp automation always carries some risk on any unofficial client; this tool connects briefly, sets one DP, and immediately unlinks. Use your own judgment and don't spam it.
 
-MIT — see [LICENSE](LICENSE).
+**Why did my users' access reset after a deploy?**
+Free tiers have ephemeral disks. `db.json` resets on restart — the admin is auto-approved on next login, everyone else re-requests (or redeems the access code). Set `DATA_DIR` to a volume for persistence.
+
+**Google login says `redirect_uri_mismatch`?**
+Register exactly `$APP_URL/api/auth/google/callback` (https, no trailing slash) in Google Cloud Console. See [docs/DEPLOY.md](docs/DEPLOY.md).
+
+## 🤝 Contributing
+
+PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Good first issues are labelled.
+
+## 📄 License
+
+MIT — see [LICENSE](LICENSE). Made by [Muneeb Rehman](https://github.com/muneebrahmancmd).
