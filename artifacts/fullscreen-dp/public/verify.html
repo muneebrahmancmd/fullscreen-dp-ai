@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Fullscreen DP AI — Enter Access Code</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<style>
+  body{font-family:'DM Mono',monospace;background:#0a0a0a;color:#f5f5f5;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
+  .card{max-width:380px;width:90%;text-align:center;padding:2rem;border:1px solid #333;border-radius:16px}
+  h1{font-family:'Syne',sans-serif}
+  input{width:100%;box-sizing:border-box;padding:.8rem;border-radius:8px;border:1px solid #444;background:#111;color:#fff;font-family:inherit;margin:1rem 0}
+  button{width:100%;padding:.8rem;border:0;border-radius:8px;background:#fff;color:#000;font-family:inherit;font-weight:700;cursor:pointer}
+  #err{color:#ff6b6b;min-height:1.2em}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Enter Access Code</h1>
+    <p>Enter the access code to unlock Fullscreen DP AI.</p>
+    <input id="code" type="text" placeholder="Access code" autocomplete="off" />
+    <button id="go">Unlock</button>
+    <p id="err"></p>
+  </div>
+<script>
+  document.getElementById('go').addEventListener('click', async () => {
+    const code = document.getElementById('code').value.trim();
+    const err = document.getElementById('err');
+    err.textContent = '';
+    try {
+      const r = await fetch('/api/verify-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.success) { window.location.href = '/'; }
+      else { err.textContent = data.error || 'Invalid access code'; }
+    } catch { err.textContent = 'Network error, try again'; }
+  });
+  document.getElementById('code').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('go').click();
+  });
+</script>
+</body>
+</html>

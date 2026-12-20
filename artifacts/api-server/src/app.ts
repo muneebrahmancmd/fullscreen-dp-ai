@@ -1,4 +1,5 @@
 import express, { type Express, type Request, type Response, type NextFunction } from "express";
+import { randomBytes } from "crypto";
 import cors from "cors";
 import session from "express-session";
 import passport from "passport";
@@ -64,7 +65,12 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-const sessionSecret = process.env["SESSION_SECRET"] || "fallback-secret-change-me";
+const sessionSecret =
+  process.env["SESSION_SECRET"] ||
+  (() => {
+    console.warn("SESSION_SECRET not set — using an ephemeral secret; sessions reset on restart. Set SESSION_SECRET in the host env.");
+    return randomBytes(32).toString("hex");
+  })();
 app.use(
   session({
     secret: sessionSecret,

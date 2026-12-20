@@ -8,7 +8,7 @@ services:
       - key: NODE_ENV
         value: production
       - key: MASTER_ACCESS_CODE
-        value: muneebrahman56
+        sync: false
       - key: SESSION_SECRET
         generateValue: true
       - key: GOOGLE_CLIENT_ID
@@ -16,4 +16,16 @@ services:
       - key: GOOGLE_CLIENT_SECRET
         sync: false
       - key: APP_URL
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: NOTIFY_EMAIL
         sync: false

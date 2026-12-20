@@ -49,7 +49,7 @@ A full-stack web app that sets your WhatsApp profile picture in fullscreen 3:4 m
 ## User preferences
 
 - App name: Fullscreen DP AI by Muneeb Rehman
-- Access code: muneebrahman56
+- Access code: set via MASTER_ACCESS_CODE env var only (never commit the value)
 - Fonts: Syne (headings) + DM Mono (labels/code)
 
 ## Gotchas
