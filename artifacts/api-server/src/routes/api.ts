@@ -143,7 +143,12 @@ router.post("/verify-code", (req: Request, res: Response) => {
     return;
   }
 
-  if (code !== masterCode) {
+  if (!masterCode) {
+    res.status(503).json({ error: "Access code is not configured on the server" });
+    return;
+  }
+
+  if (typeof code !== "string" || code !== masterCode) {
     res.status(400).json({ error: "Invalid access code" });
     return;
   }

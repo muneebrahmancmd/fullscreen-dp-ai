@@ -9,7 +9,7 @@ Find the current repo via GitHub search for `awesome-whatsapp` (lists move/renam
 Only submit if the list accepts applications/tools (many awesome-whatsapp lists are API/library-only).
 Entry format (adapt to the list's actual format):
 ```
-- [Fullscreen DP AI](https://github.com/muneebrahmancmd/fullscreen-dp-ai) - Set your WhatsApp profile picture in fullscreen 9:16 without cropping, via the official pairing-code flow. TypeScript, MIT. Demo: https://fullscreen-dp-ai.onrender.com
+- [Fullscreen DP AI](https://github.com/muneebrahmancmd/fullscreen-dp-ai) - Set your WhatsApp profile picture in fullscreen 9:16 without cropping, via the official pairing-code flow. TypeScript, MIT. Demo: https://fullscreen-dp-ai-production.up.railway.app
 ```
 
 ## 2. awesome-typescript
@@ -35,7 +35,7 @@ Demo instance link in PR description (selfhosted list maintainers often test).
 ```
 Hi! I'm the author of Fullscreen DP AI (MIT, TypeScript).
 
-It lets users set a WhatsApp profile picture in full 9:16 without WhatsApp's square crop, via the official pairing-code flow (whatsapp-web.js). Self-hostable via a single Dockerfile / docker-compose; live demo: https://fullscreen-dp-ai.onrender.com
+It lets users set a WhatsApp profile picture in full 9:16 without WhatsApp's square crop, via the official pairing-code flow (whatsapp-web.js). Self-hostable via a single Dockerfile / docker-compose; live demo: https://fullscreen-dp-ai-production.up.railway.app
 
 Happy to adjust the entry format/category to match the list's conventions. Thanks for maintaining this list!
 ```

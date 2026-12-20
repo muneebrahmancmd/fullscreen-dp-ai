@@ -5,6 +5,7 @@ import passport from "passport";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "http";
+import { randomBytes } from "crypto";
 import { Server as SocketIOServer } from "socket.io";
 import pinoHttp from "pino-http";
 import { logger } from "./lib/logger.js";
@@ -73,10 +74,17 @@ app.use(cors({ origin: APP_URL || "*", credentials: true }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-const sessionSecret = process.env["SESSION_SECRET"] || "fallback-secret-change-me";
-if (!process.env["SESSION_SECRET"]) {
-  logger.warn("SESSION_SECRET not set — using dev fallback secret. Set it in production!");
-}
+// Fail-closed-ish (from main): no static fallback secret — if SESSION_SECRET
+// is unset, use an ephemeral random secret (sessions reset on restart, but
+// no forgeable default credential ever ships).
+const sessionSecret =
+  process.env["SESSION_SECRET"] ||
+  (() => {
+    logger.warn(
+      "SESSION_SECRET not set — using an ephemeral secret; sessions reset on restart. Set SESSION_SECRET in the host env."
+    );
+    return randomBytes(32).toString("hex");
+  })();
 app.use(
   session({
     secret: sessionSecret,

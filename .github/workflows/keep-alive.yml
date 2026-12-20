@@ -6,7 +6,7 @@ name: Keep-alive (Render free tier)
 #
 # Setup (one-time, ~2 minutes):
 #   Repo → Settings → Secrets and variables → Actions → Variables →
-#   New variable:  APP_URL = https://fullscreen-dp-ai.onrender.com
+#   New variable:  APP_URL = https://fullscreen-dp-ai-production.up.railway.app
 # (Or just edit the fallback below.) Public repos get free Actions minutes.
 #
 # 750 Render instance-hours/month ≥ 744h needed for one always-on service.
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           BASE="${{ vars.APP_URL }}"
-          if [ -z "$BASE" ]; then BASE="https://fullscreen-dp-ai.onrender.com"; fi
+          if [ -z "$BASE" ]; then BASE="https://fullscreen-dp-ai-production.up.railway.app"; fi
           URL="${BASE%/}/api/healthz"
           echo "Pinging $URL"
           # Retry once: a sleeping free service needs ~1 min to wake.

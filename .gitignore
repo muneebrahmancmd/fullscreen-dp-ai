@@ -53,12 +53,19 @@ artifacts/api-server/.wwebjs_auth/
 artifacts/api-server/.wwebjs_cache/
 artifacts/api-server/db.json
 
-
-
-
-
-# NOTE: verify.html and src/lib/email.ts are REQUIRED source files and
-# must stay tracked — a fresh clone previously failed to build without them.
-
-
-
+# Secrets & private data — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+db.json
+**/db.json
+.wwebjs_auth/
+.wwebjs_cache/
+**/.wwebjs_auth/
+**/.wwebjs_cache/
+artifacts/api-server/uploads/*
+!artifacts/api-server/uploads/.gitkeep
+attached_assets/
+.agents/

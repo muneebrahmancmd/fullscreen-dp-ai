@@ -20,7 +20,8 @@ services:
       - key: SESSION_SECRET
         generateValue: true
       # Paste your Google OAuth values (https://console.cloud.google.com/apis/credentials)
-      # Redirect URI to register: https://fullscreen-dp-ai.onrender.com/api/auth/google/callback
+      # Redirect URI to register: https://fullscreen-dp-ai-production.up.railway.app/api/auth/google/callback
+      # (current production host is Railway; on Render use your *.onrender.com URL instead)
       - key: APP_URL
         sync: false
       - key: GOOGLE_CLIENT_ID
@@ -35,4 +36,15 @@ services:
       # Public live demo without Google login: set to "true" on a demo
       # instance only. Leave unset/false for a private instance.
       - key: DEMO_MODE
+        sync: false
+      # Optional email notifications (from main)
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: NOTIFY_EMAIL
         sync: false

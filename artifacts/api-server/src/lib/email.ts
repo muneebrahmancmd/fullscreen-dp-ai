@@ -15,8 +15,11 @@ import { logger } from "./logger.js";
  * mail API (see docs/DEPLOY.md).
  */
 
+// NOTIFY_EMAIL (main) takes precedence, then ADMIN_EMAIL, then the default.
 const ADMIN_EMAIL =
-  process.env["ADMIN_EMAIL"] || "muneebrahma.n500@gmail.com";
+  process.env["NOTIFY_EMAIL"] ||
+  process.env["ADMIN_EMAIL"] ||
+  "muneebrahma.n500@gmail.com";
 const FROM = process.env["SMTP_FROM"] || "Fullscreen DP AI <no-reply@localhost>";
 
 let transporter: ReturnType<typeof nodemailer.createTransport> | null = null;

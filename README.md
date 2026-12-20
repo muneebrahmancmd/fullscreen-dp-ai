@@ -12,7 +12,7 @@
 [![Node](https://img.shields.io/badge/Node-24-green.svg)](https://nodejs.org/)
 [![Stars](https://img.shields.io/github/stars/muneebrahmancmd/fullscreen-dp-ai?style=flat)](https://github.com/muneebrahmancmd/fullscreen-dp-ai/stargazers)
 
-**[Live Demo](https://fullscreen-dp-ai.onrender.com)** (after free deploy — see below) · [Deploy your own in 3 min (free)](docs/DEPLOY.md) · [Report a bug](https://github.com/muneebrahmancmd/fullscreen-dp-ai/issues/new) · [Contributing](CONTRIBUTING.md)
+**[Live Demo](https://fullscreen-dp-ai-production.up.railway.app)** · [Deploy your own in 3 min (free)](docs/DEPLOY.md) · [Report a bug](https://github.com/muneebrahmancmd/fullscreen-dp-ai/issues/new) · [Contributing](CONTRIBUTING.md)
 
 </div>
 
@@ -28,18 +28,20 @@
 - ⚡ **Real-time progress** — Socket.io step-by-step status while everything happens
 - 🔐 **Google login + access codes** — admin approval panel, grant/revoke per user
 - 📤 **"Made with" share card** — one-tap share to WhatsApp/X + star button after every successful DP set
-- 🆓 **$0 hosting** — deploys free on Render (Docker), or self-host anywhere with the included `docker-compose.yml`
+- 🆓 **$0 hosting** — live on Railway now; deploy free on Render/Railway (Docker), or self-host anywhere with the included `docker-compose.yml` (see [permanence plan](docs/PERMANENT-HOSTING.md))
 
 ## 🚀 Quick start
 
 ### 1. Use the live demo
-Open the [live demo](https://fullscreen-dp-ai.onrender.com), upload a photo, enter your WhatsApp number, type the pairing code on your phone — done.
+Open the [live demo](https://fullscreen-dp-ai-production.up.railway.app), upload a photo, enter your WhatsApp number, type the pairing code on your phone — done.
 
 ### 2. Deploy your own — free forever, no card
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/muneebrahmancmd/fullscreen-dp-ai)
 
-One click, or follow the step-by-step in **[docs/DEPLOY.md](docs/DEPLOY.md)** (Render / Oracle VM / any VPS / local Docker — same Dockerfile everywhere).
+> **Current live host: Railway** (this repo's `railway.toml` + Dockerfile auto-deploy on push to the branch). Render's button works too — note Render may ask for a $1 identity-verification charge on some accounts; Railway/GitHub login needs no card. Permanence after the Railway trial: **[docs/PERMANENT-HOSTING.md](docs/PERMANENT-HOSTING.md)**.
+
+One click, or follow the step-by-step in **[docs/DEPLOY.md](docs/DEPLOY.md)** (Railway / Render / Oracle VM / any VPS / local Docker — same Dockerfile everywhere).
 
 ### 3. Run locally
 
