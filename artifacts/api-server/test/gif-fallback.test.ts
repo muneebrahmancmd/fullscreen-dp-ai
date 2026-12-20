@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { extractSampledFrames, processGifDp, sampledIndices, planLoopFrames, selectDistinctIndices, frameDistance, rateLimitPenaltyMs, hashChanged, DISTINCT_MIN_DIFF, LOOP_INTERVAL_START_MS, MAX_ATTEMPTS_PER_60S } from "../src/lib/gif-dp.js";
-import { friendlyError, startLinkAttempt, type LinkSocket } from "../src/lib/whatsapp.js";
+import { fetchStoredPictureBytes, friendlyError, startLinkAttempt, type LinkSocket } from "../src/lib/whatsapp.js";
 
 const FIX = path.join(process.cwd(), "test", "fixtures");
 const fx = (name: string) => path.join(FIX, name);
@@ -480,4 +480,22 @@ test("picture flow is untouched: picture mode does not go through the GIF loop",
   // picture-mode tests live in whatsapp.test.ts (unchanged); this asserts the GIF loop is GIF-only.
   const { sent } = await run(() => "ok", { gifSessionMs: 60_000 });
   assert.ok(sent.some((e) => e.event === "gif-session"));
+});
+
+test("viewer fetch asks for a fresh copy (no-store, no-cache) so a CDN cache cannot fake changed=false", async () => {
+  const orig = globalThis.fetch;
+  let seen: { cache?: string; headers?: Record<string, string> } = {};
+  globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+    seen = { cache: init?.cache, headers: init?.headers as Record<string, string> };
+    return new Response(Buffer.from("pic"), { status: 200 });
+  }) as typeof fetch;
+  try {
+    const sock = { profilePictureUrl: async () => "https://pps.example/pic.jpg" } as unknown as LinkSocket;
+    const bytes = await fetchStoredPictureBytes(sock, "923001234567@s.whatsapp.net");
+    assert.equal(bytes?.toString(), "pic");
+    assert.equal(seen.cache, "no-store");
+    assert.equal(seen.headers?.["Cache-Control"], "no-cache");
+  } finally {
+    globalThis.fetch = orig;
+  }
 });
