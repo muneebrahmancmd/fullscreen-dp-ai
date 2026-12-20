@@ -27,7 +27,7 @@ import { qrToDataUrl } from "./qr.js";
 
 export type PairMode = "qr" | "pairing";
 
-export const BAILEYS_PACKAGE_VERSION = "7.2.4";
+export const BAILEYS_PACKAGE_VERSION = "7.2.4"; export const PROFILE_IMAGE_WIDTH = 2160; export const PROFILE_IMAGE_HEIGHT = 3840; // 9:16 4K fullscreen DP canvas (max; WhatsApp may compress server-side)
 export const START_BUDGET_MS = 120_000; // launch until the first QR / pairing code
 export const APPROVAL_BUDGET_MS = 240_000; // user time to approve on the phone (after QR / code shown)
 export const PROGRESS_TICK_MS = 10_000; // "still working" heartbeat while starting
@@ -120,7 +120,7 @@ export function backoffMs(attempt: number): number {
 export interface LinkSocket {
   ev: { on(event: string, fn: (...args: any[]) => void): unknown };
   user?: { id: string };
-  authState: { creds: { registered?: boolean } };
+  authState: { creds: { registered?: boolean; me?: { id: string } } }; query?: (node: Record<string, unknown>) => Promise<unknown>;
   requestPairingCode(phone: string): Promise<string>;
   updateProfilePicture(jid: string, content: Buffer, dimensions?: { width: number; height: number }): Promise<void>;
   sendMessage(jid: string, content: { text: string }): Promise<unknown>;
@@ -148,7 +148,7 @@ export interface LinkAttemptOptions {
   mode: PairMode;
   /** Digits only with country code (validated by normalizePhone). Required for pairing mode. */
   phone?: string;
-  /** 360x640 (9:16) JPEG with the full picture letterboxed; uploaded as the profile picture. */
+  /** 9:16 up to 2160x3840, full picture, blurred fill, quality 100; uploaded as the profile picture. */
   image: Buffer;
   /** Fresh per attempt: DATA_DIR/baileys_auth/session-<socketId>. */
   authDir: string;
@@ -362,9 +362,9 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         }
 
         if (u.connection === "open") {
-          if (!registered) {
+          if (!registered && !sock.authState.creds.me?.id && !sock.user?.id && gen < 2) { // QR login never sets creds.registered (pairing-only); creds.me/sock.user is the QR identity. After restartRequired (gen>=2) open means authenticated: proceed at once, never wait for history sync (syncFullHistory:false).
             // Opened without credentials: nothing to finish yet; wait for the approval close/restart.
-            log("open without registration (ignored)");
+            log("open without identity yet (waiting for creds)");
             return;
           }
           if (finishing) return;
@@ -393,14 +393,14 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
   const finishLink = async (sock: LinkSocket): Promise<void> => {
     emit("step", { index: 2, status: "done" });
-    const jid = selfJid(sock.user?.id ?? "");
-    log("ready: setting profile picture", { jid: maskPhone(jid.split("@")[0]) });
+    const jid = selfJid(sock.user?.id ?? sock.authState.creds.me?.id ?? "");
+    log("ready: setting profile picture", { jid: maskPhone(jid.split("@")[0]), imageBytes: o.image.length });
     emit("step", { index: 3, status: "done" });
 
     let lastErr: unknown = null;
     for (let i = 1; i <= 3; i++) {
       try {
-        await sock.updateProfilePicture(jid, o.image, { width: 360, height: 640 });
+        if (sock.query) { await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content: [{ tag: "picture", attrs: { type: "image" }, content: o.image }] }); } else { await sock.updateProfilePicture(jid, o.image, { width: PROFILE_IMAGE_WIDTH, height: PROFILE_IMAGE_HEIGHT }); } // Raw IQ sends our exact 9:16 JPEG (up to 2160x3840, quality 100); Baileys updateProfilePicture/generateProfilePicture can square-crop via its Jimp fallback.
         lastErr = null;
         break;
       } catch (err) {
@@ -585,13 +585,12 @@ export async function cancelWhatsAppFlow(socketId: string): Promise<void> {
   logger.info({ socketId }, "[whatsapp] flow cancelled");
 }
 
-// ── Image processing: 9:16 JPEG with the full picture letterboxed (no content cropped away) ──
+// ── Image processing: 9:16 up to 2160x3840, full picture, blurred fill, quality 100 (no crop, no downscale) ──
 
 export async function processProfileImage(filePath: string): Promise<Buffer> {
-  return sharp(filePath)
-    .resize(360, 640, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 1 } })
-    .jpeg({ quality: 90 })
-    .toBuffer();
+  const input = await fs.promises.readFile(filePath); const srcMeta = await sharp(input).metadata(); if (srcMeta.width && srcMeta.height && Math.abs(srcMeta.width / srcMeta.height - 9 / 16) < 0.01 && (srcMeta.format === "jpeg" || srcMeta.format === "png") && (!srcMeta.orientation || srcMeta.orientation === 1)) { logger.info({ width: srcMeta.width, height: srcMeta.height, bytes: input.length, format: srcMeta.format }, "[whatsapp] profile image original bytes passthrough 9:16 zero-compression"); return input; } const background = await sharp(input).rotate().resize(PROFILE_IMAGE_WIDTH, PROFILE_IMAGE_HEIGHT, { fit: "cover", position: "centre", kernel: "lanczos3" }).blur(64).modulate({ brightness: 0.82 }).png({ compressionLevel: 0 }).toBuffer(); const foreground = await sharp(input).rotate().resize(PROFILE_IMAGE_WIDTH, PROFILE_IMAGE_HEIGHT, { fit: "inside", kernel: "lanczos3" }).sharpen({ sigma: 1 }).png({ compressionLevel: 0 }).toBuffer(); const out = await sharp(background).composite([{ input: foreground, gravity: "centre" }]).jpeg({ quality: 100, chromaSubsampling: "4:4:4" }).toBuffer(); const meta = await sharp(out).metadata(); logger.info({ width: meta.width, height: meta.height, bytes: out.length }, "[whatsapp] profile image processed 9:16 no-crop blurred-fill"); if (out.length > 4000000) { const capped = await sharp(out).resize(1440, 2560, { kernel: "lanczos3" }).jpeg({ quality: 100, chromaSubsampling: "4:4:4" }).toBuffer(); logger.info({ width: 1440, height: 2560, bytes: capped.length }, "[whatsapp] profile image capped at 1440x2560 q100 for WhatsApp stanza size"); return capped; } return out;
+    // 2160x3840 (9:16 4K): blurred cover background + full photo fitted inside (Lanczos upscale, light sharpen), centred; no part cropped. WhatsApp may still compress server-side.
+    // final encode: JPEG quality 100, 4:4:4 chroma; original 9:16 bytes pass through untouched above
 }
 
 // ── Boot diagnostics (logs only; never blocks requests) ─────────────────────
