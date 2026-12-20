@@ -225,7 +225,7 @@ test("GIF flow: uploads the animated GIF via the profile IQ (picture + preview),
 
   const ok = h.events("success");
   assert.equal(ok.length, 1);
-  assert.deepEqual(ok[0], { dpType: "gif", animated: true, storedFormat: "gif", frames: 4 });
+  assert.deepEqual(ok[0], { dpType: "gif", method: "gif", methodLabel: "animated GIF", animated: true, storedFormat: "gif", frames: 4, static: false });
 });
 
 test("GIF flow: if WhatsApp stores only a still frame, success says so (animated: false)", async () => {
@@ -242,7 +242,7 @@ test("GIF flow: if WhatsApp stores only a still frame, success says so (animated
   assert.equal(h.events("success")[0].storedFormat, "jpeg");
 });
 
-test("GIF flow: WhatsApp refusing the GIF (not-acceptable) fails clearly and still unlinks", async () => {
+test("GIF flow: WhatsApp refusing every route fails clearly (ladder walked, no raw code) and still unlinks", async () => {
   const gif = await processGifDp(fx("anim-6s.gif"));
   const h = gifHarness();
   const a = startLinkAttempt(h.opts(gif));
@@ -251,8 +251,9 @@ test("GIF flow: WhatsApp refusing the GIF (not-acceptable) fails clearly and sti
   s.authState.creds.registered = true;
   s.queryError = new Error("not-acceptable");
   s.emit("connection.update", { connection: "open" });
-  await assert.rejects(a.done, (e: unknown) => (e as { kind?: string }).kind === "profile_failed" && /rejected the GIF/.test((e as Error).message));
-  assert.equal(s.queries.length, 1, "not-acceptable is not retried with the same bytes");
+  await assert.rejects(a.done, (e: unknown) => (e as { kind?: string }).kind === "profile_failed" && /did not accept any GIF-based picture/.test((e as Error).message));
+  // gif(1) + webp 540/360 (2) + frame cycle 1080/405 first frame (2) + static 1080/405 (2): each refused once, never retried
+  assert.equal(s.queries.length, 7, "each route tried once; not-acceptable is not retried with the same bytes");
   assert.equal(s.logoutCalls, 1, "device unlinked on failure");
 });
 
