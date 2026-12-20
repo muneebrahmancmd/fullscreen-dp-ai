@@ -171,7 +171,7 @@ test("QR mode: qr event emits a PNG data URL to the owning socket only, and refr
   }
 });
 
-test("QR mode: scan → isNewLogin → 515 restart → open → DP set (360x640, 9:16) → logout → success", async () => {
+test("QR mode: scan → isNewLogin → 515 restart → open → DP set (2160x3840, 9:16) → logout → success", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -179,18 +179,18 @@ test("QR mode: scan → isNewLogin → 515 restart → open → DP set (360x640,
   s1.emit("connection.update", { connection: "connecting", qr: "2@ref,key==" });
   await tick();
   // Phone scanned: Baileys reports a new login and then asks for a restart with the same credentials.
-  s1.authState.creds.registered = true;
+  s1.authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   s1.emit("connection.update", { connection: "connecting", isNewLogin: true });
   s1.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } });
   await tick();
   assert.equal(h.socks.length, 2, "restartRequired must create a new socket (reconnect)");
   const s2 = h.socks[1];
-  s2.authState.creds.registered = true;
+  s2.authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   s2.emit("connection.update", { connection: "open" });
   await a.done;
   assert.equal(s2.picCalls.length, 1);
   assert.equal(s2.picCalls[0].jid, "923001234567@s.whatsapp.net");
-  assert.deepEqual(s2.picCalls[0].dims, { width: 360, height: 640 });
+  assert.deepEqual(s2.picCalls[0].dims, { width: 2160, height: 3840 });
   assert.equal(s2.logoutCalls, 1, "device is unlinked after the picture is set");
   const steps = h.events("step").map((s: any) => `${s.index}:${s.status}`);
   assert.ok(steps.includes("4:done") && steps.includes("5:done"));
@@ -215,7 +215,7 @@ test("network close (428) before pairing retries with backoff, then opens", asyn
   h.socks[0].emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 428 } } } });
   await tick();
   assert.equal(h.socks.length, 2, "a new socket is created after a network close");
-  h.socks[1].authState.creds.registered = true;
+  h.socks[1].authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   h.socks[1].emit("connection.update", { connection: "open" });
   await a.done;
   assert.equal(h.events("success").length, 1);
@@ -244,7 +244,7 @@ test("profile picture upload retries transient failures, then succeeds", async (
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
-  h.socks[0].authState.creds.registered = true;
+  h.socks[0].authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   h.socks[0].picFailures = 2;
   h.socks[0].emit("connection.update", { connection: "open" });
   await a.done;
@@ -256,7 +256,7 @@ test("profile picture failing 3 times unlinks and reports profile_failed", async
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
-  h.socks[0].authState.creds.registered = true;
+  h.socks[0].authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   h.socks[0].picFailures = 9;
   h.socks[0].emit("connection.update", { connection: "open" });
   await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "profile_failed");
@@ -313,10 +313,10 @@ test("pairing mode: after pairing, restartRequired reconnects and finishes like 
   const s1 = h.socks[0];
   s1.emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
   await tick();
-  s1.authState.creds.registered = true;
+  s1.authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   s1.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } });
   await tick();
-  h.socks[1].authState.creds.registered = true;
+  h.socks[1].authState.creds.registered = false; // QR: registered stays false, creds.me is identity
   h.socks[1].emit("connection.update", { connection: "open" });
   await a.done;
   assert.equal(h.events("success").length, 1);
