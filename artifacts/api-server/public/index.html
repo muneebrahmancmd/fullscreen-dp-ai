@@ -456,6 +456,14 @@
     }
     .gh-line { font-family: 'DM Mono', monospace; font-size: 0.68rem; color: rgba(255,255,255,0.4); margin-top: 1rem; text-align: center; }
     .gh-line a { color: rgba(255,255,255,0.75); }
+      /* ===== Connect method tabs (QR / Pairing code) ===== */
+    .mode-tabs { display:flex; gap:4px; background:rgba(255,255,255,.06); border-radius:12px; padding:4px; }
+    .mode-tab { flex:1; border:0; background:transparent; color:#cfd6e4; padding:10px; border-radius:9px; font-weight:600; font-size:14px; cursor:pointer; }
+    .mode-tab.active { background:#25d366; color:#06210f; }
+    .form-error { display:none; color:#ff7b7b; font-size:13px; line-height:1.45; }
+    .countdown { font-size:12px; opacity:.75; margin-top:6px; }
+    .qr-img { width:230px; height:230px; background:#fff; border-radius:12px; padding:8px; image-rendering:pixelated; }
+    .retry-btn { margin-top:14px; padding:10px 18px; border:0; border-radius:10px; background:#25d366; color:#06210f; font-weight:700; cursor:pointer; }
   </style>
 </head>
 <body>
@@ -484,14 +492,19 @@
     <p class="main-subtitle">Set your WhatsApp profile picture — full size, no cropping</p>
 
     <div class="card">
-      <div>
-        <div class="field-label">WhatsApp Number</div>
+      <div class="mode-tabs" role="tablist" aria-label="Connect method">
+        <button type="button" class="mode-tab active" role="tab" id="tabQr" data-mode="qr" aria-selected="true">QR Code</button>
+        <button type="button" class="mode-tab" role="tab" id="tabPair" data-mode="pairing" aria-selected="false">Pairing Code</button>
+      </div>
+      <div id="phoneField" style="display:none">
+        <div class="field-label">WhatsApp Number (with country code)</div>
         <input
           class="field-input"
           id="phoneInput"
           type="tel"
           placeholder="+92 300 0000000"
           inputmode="numeric"
+          autocomplete="tel"
         />
       </div>
       <div>
@@ -512,6 +525,7 @@
           </div>
         </div>
       </div>
+      <div class="form-error" id="formError" role="alert"></div>
       <button class="start-btn" id="startBtn">Start Process</button>
       <p class="gh-line">Free &amp; open source (MIT) · <a href="https://github.com/muneebrahmancmd/fullscreen-dp-ai" target="_blank" rel="noopener">★ Star on GitHub</a></p>
     </div>
@@ -554,15 +568,24 @@
       </div>
     </div>
 
+    <div class="pair-box" id="qrBox" style="display:none">
+      <div class="pair-box-label">Scan with WhatsApp</div>
+      <img class="qr-img" id="qrImg" alt="WhatsApp QR code" />
+      <div class="pair-instruction">WhatsApp → Linked Devices → Link a device → scan this code</div>
+      <div class="countdown" id="qrCountdown"></div>
+    </div>
+
     <div class="pair-box" id="pairBox">
       <div class="pair-box-label">WhatsApp Pairing Code</div>
       <div class="pair-code" id="pairCode">----</div>
-      <div class="pair-instruction">Enter this in WhatsApp → Linked Devices</div>
+      <div class="pair-instruction">WhatsApp → Linked Devices → Link a device → Link with phone number instead → enter this code</div>
+      <div class="countdown" id="pairCountdown"></div>
     </div>
 
     <div class="error-box" id="errorBox">
       <div class="error-msg" id="errorMsg">Something went wrong.</div>
-      <button class="try-again-btn" onclick="restart()">Try Again</button>
+      <button class="retry-btn" type="button" onclick="retryFlow()">↩ Try again</button>
+      <button class="try-again-btn" onclick="restart()">Start over</button>
     </div>
   </div>
 
@@ -585,7 +608,7 @@
     <button class="again-btn" onclick="restart()">↩ Start Again</button>
   </div>
 
-  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script src="/vendor/socket.io.min.js"></script>
   <script>
     const STEP_PERCENTAGES = [12, 30, 48, 65, 85, 100];
 
@@ -595,9 +618,16 @@
     let currentPct = 0;
     let targetPct = 0;
     let rafId = null;
+    let connectMode = 'qr';          // 'qr' | 'pairing'
+    let countdownTimer = null;
+    let flowActive = false;
 
     const socket = io({ path: '/api/socket.io' });
     socket.on('connect', () => { socketId = socket.id; });
+    socket.on('disconnect', () => {
+      socketId = null;
+      if (flowActive) showError('Connection to the server dropped. Click Try again.');
+    });
 
     // Referral capture (first-touch): ?ref=username is remembered and
     // baked into this user's share links, so "Made with" posts carry credit.
@@ -649,6 +679,21 @@
       })
       .catch(() => {});
 
+    // Connect-method tabs (QR Code | Pairing Code)
+    function setConnectMode(mode) {
+      connectMode = mode === 'pairing' ? 'pairing' : 'qr';
+      document.querySelectorAll('.mode-tab').forEach(btn => {
+        const active = btn.dataset.mode === connectMode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      document.getElementById('phoneField').style.display = connectMode === 'pairing' ? 'block' : 'none';
+      hideFormError();
+    }
+    document.querySelectorAll('.mode-tab').forEach(btn => {
+      btn.addEventListener('click', () => setConnectMode(btn.dataset.mode));
+    });
+
     // File input
     document.getElementById('fileInput').addEventListener('change', function() {
       const file = this.files[0];
@@ -664,73 +709,102 @@
       reader.readAsDataURL(file);
     });
 
+    // Client-side mirror of the server's normalizePhone() (server is authoritative).
+    function phoneProblem(raw) {
+      const s = (raw || '').trim();
+      if (!s) return 'Please enter your WhatsApp number with country code.';
+      const compact = s.replace(/[\s\-().]/g, '');
+      if (!/^\+?\d+$/.test(compact)) return 'The number can only contain digits, spaces, + or dashes.';
+      let d = compact.replace(/^\+/, '');
+      if (!compact.startsWith('+') && d.startsWith('00')) d = d.slice(2);
+      if (d.startsWith('0')) return 'Remove the leading 0 and add the country code instead, e.g. 923001234567 (not 03001234567).';
+      if (d.length < 8) return 'That number is too short. Include the country code, e.g. 923001234567.';
+      if (d.length > 15) return 'That number is too long. International numbers have at most 15 digits.';
+      if (/^3\d{9}$/.test(d)) return 'Missing country code. Pakistan numbers start with 92 — try 92' + d + '.';
+      return null;
+    }
+
+    function showFormError(msg) {
+      const el = document.getElementById('formError');
+      el.textContent = msg;
+      el.style.display = 'block';
+    }
+    function hideFormError() {
+      const el = document.getElementById('formError');
+      el.textContent = '';
+      el.style.display = 'none';
+    }
+
     // Start button
     document.getElementById('startBtn').addEventListener('click', async () => {
-      const phone = document.getElementById('phoneInput').value.trim();
-      const cleanPhone = phone.replace(/\D/g, '');
+      hideFormError();
+      if (connectMode === 'pairing') {
+        const problem = phoneProblem(document.getElementById('phoneInput').value);
+        if (problem) { showFormError(problem); return; }
+      }
+      if (!uploadedFile) { showFormError('Please select an image first.'); return; }
+      if (!socketId) { showFormError('Connecting to server, please try again in a moment.'); return; }
 
-      if (!cleanPhone) {
-        alert('Please enter your WhatsApp number.');
-        return;
-      }
-      if (cleanPhone.length < 10) {
-        alert('Please enter a valid phone number with country code (e.g. 923001234567).');
-        return;
-      }
-      if (!uploadedFile) {
-        alert('Please select an image first.');
-        return;
-      }
-      if (!socketId) {
-        alert('Connecting to server, please try again in a moment.');
-        return;
-      }
-
+      flowActive = true;
       showScreen('screenProcessing');
       resetSteps();
 
       const formData = new FormData();
       formData.append('image', uploadedFile);
-      formData.append('phone', cleanPhone);
+      formData.append('mode', connectMode);
+      formData.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
       formData.append('socketId', socketId);
 
       try {
         const res = await fetch('/api/start', { method: 'POST', body: formData });
         if (!res.ok) {
           const d = await res.json().catch(() => ({}));
-          showError(d.error || 'Failed to connect. Please try again.');
+          flowActive = false;
+          showScreen('screenLanding');
+          showFormError(d.error || 'Could not start. Please try again.');
         }
       } catch {
-        showError('Failed to connect. Please try again.');
+        flowActive = false;
+        showScreen('screenLanding');
+        showFormError('Could not reach the server. Please try again.');
       }
     });
 
-    // Socket events
+    // Socket events — identical handling for QR and pairing code
     socket.on('step', ({ index, status }) => {
       updateStep(index, status);
       if (status === 'done') {
         animatePct(STEP_PERCENTAGES[index]);
-        if (index === 1) {
-          const pairBox = document.getElementById('pairBox');
-          pairBox.style.transition = 'opacity 0.5s';
-          pairBox.style.opacity = '0';
-          setTimeout(() => { pairBox.style.display = 'none'; }, 500);
-        }
+        if (index === 1) hideConnectBoxes();   // linked → both QR and code panels go away
       } else if (status === 'active') {
         animatePct(STEP_PERCENTAGES[index] - 5);
       }
     });
 
-    socket.on('paircode', ({ code }) => {
+    socket.on('qr', ({ dataUrl, expiresAt }) => {
+      hideBox('pairBox');
+      document.getElementById('qrImg').src = dataUrl;
+      showBox('qrBox');
+      startCountdown('qrCountdown', expiresAt, 'QR refreshes automatically in');
+    });
+
+    socket.on('paircode', ({ code, expiresAt }) => {
+      hideBox('qrBox');
       document.getElementById('pairCode').textContent = code;
-      const pairBox = document.getElementById('pairBox');
-      pairBox.style.display = 'block';
-      pairBox.style.opacity = '1';
+      showBox('pairBox');
+      startCountdown('pairCountdown', expiresAt, 'New code appears automatically in');
+    });
+
+    socket.on('status', ({ message }) => {
+      if (message) document.getElementById('pairCountdown').textContent = message;
     });
 
     socket.on('success', () => {
+      flowActive = false;
+      stopCountdown();
       animatePct(100, () => {
         document.getElementById('successImg').src = uploadedBase64 || '';
+        wireShareButtons();   // was never called before: share links stayed inert
         showScreen('screenSuccess');
       });
     });
@@ -740,6 +814,45 @@
     });
 
     // Helpers
+    function showBox(id) {
+      const el = document.getElementById(id);
+      el.style.transition = 'opacity 0.3s';
+      el.style.opacity = '1';
+      el.style.display = 'block';
+    }
+    function hideBox(id) {
+      document.getElementById(id).style.display = 'none';
+    }
+    function hideConnectBoxes() {
+      stopCountdown();
+      ['qrBox', 'pairBox'].forEach(id => {
+        const el = document.getElementById(id);
+        el.style.transition = 'opacity 0.5s';
+        el.style.opacity = '0';
+        setTimeout(() => { el.style.display = 'none'; }, 500);
+      });
+    }
+
+    function startCountdown(elId, expiresAt, label) {
+      stopCountdown();
+      const el = document.getElementById(elId);
+      const tick = () => {
+        const ms = expiresAt - Date.now();
+        if (ms <= 0) {
+          el.textContent = 'Waiting for the next one…';
+          return;
+        }
+        const total = Math.ceil(ms / 1000);
+        el.textContent = label + ' ' + Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+      };
+      tick();
+      countdownTimer = setInterval(tick, 500);
+    }
+    function stopCountdown() {
+      if (countdownTimer) clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+
     function showScreen(id) {
       document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
       document.getElementById(id).classList.add('active');
@@ -751,7 +864,10 @@
         el.classList.remove('active', 'done');
         el.querySelector('.step-circle').textContent = '○';
       }
-      document.getElementById('pairBox').style.display = 'none';
+      stopCountdown();
+      hideBox('pairBox');
+      hideBox('qrBox');
+      document.getElementById('qrImg').removeAttribute('src');
       document.getElementById('errorBox').style.display = 'none';
       currentPct = 0;
       targetPct = 0;
@@ -794,11 +910,26 @@
     }
 
     function showError(msg) {
+      flowActive = false;
+      stopCountdown();
+      if (socketId) socket.emit('cancel');
       document.getElementById('errorMsg').textContent = msg;
       document.getElementById('errorBox').style.display = 'block';
     }
 
+    // Back to the connect step with phone + photo kept (after an error or cancel).
+    function retryFlow() {
+      if (socketId) socket.emit('cancel');
+      flowActive = false;
+      stopCountdown();
+      resetSteps();
+      showScreen('screenLanding');
+      showFormError('Ready when you are — pick QR or Pairing Code and try again.');
+    }
+
     function restart() {
+      if (socketId) socket.emit('cancel');
+      flowActive = false;
       uploadedFile = null;
       uploadedBase64 = null;
       document.getElementById('phoneInput').value = '';
@@ -806,8 +937,11 @@
       document.getElementById('uploadDefault').style.display = 'flex';
       document.getElementById('uploadPreview').style.display = 'none';
       resetSteps();
+      hideFormError();
       showScreen('screenLanding');
     }
+
+    setConnectMode('qr');
   </script>
 </body>
 </html>

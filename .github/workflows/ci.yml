@@ -33,6 +33,10 @@ jobs:
         run: pnpm --filter @workspace/api-server run typecheck
       - name: Build API server
         run: pnpm --filter @workspace/api-server run build
+      # WhatsApp unit tests: phone normalization, QR -> PNG data URL, pairing and
+      # QR event wiring against a mock client, browser-cleanup matching.
+      - name: "Unit tests (WhatsApp pairing/QR, phone normalization)"
+        run: pnpm --filter @workspace/api-server run test
       - name: "Smoke test (demo mode - pages, health, /api/me)"
         run: |
           cd artifacts/api-server
@@ -51,6 +55,8 @@ jobs:
           curl -sf http://127.0.0.1:18080/verify.html | grep -qi "Access Code"
           # Demo mode user
           curl -sf http://127.0.0.1:18080/api/me | grep -q 'demo@fullscreen-dp-ai.local'
+          # Socket.IO client bundle is vendored and served (QR/pairing live updates)
+          curl -sf http://127.0.0.1:18080/vendor/socket.io.min.js | grep -q "Socket.IO\|socket.io"
           kill $SRV 2>/dev/null || true
           trap - EXIT
       - name: "Smoke test (no Google env - boots + auth gate)"

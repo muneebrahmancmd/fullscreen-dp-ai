@@ -11,6 +11,7 @@ ENV PUPPETEER_SKIP_DOWNLOAD=true \
     NODE_ENV=production \
     NODE_OPTIONS=--max-old-space-size=384 \
     PORT=8080 \
+    CHROMIUM_PATH=/usr/bin/chromium \
     CI=true
 
 RUN corepack enable && corepack prepare pnpm@10.15.0 --activate

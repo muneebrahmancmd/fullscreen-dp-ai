@@ -7,7 +7,9 @@ import { getDb, getDataDir, User } from "../lib/db.js";
 import { isAdminUser } from "../lib/admin.js";
 import { sendAccessStatusNotification } from "../lib/email.js";
 import { isDemoMode, DEMO_USER } from "../lib/demo.js";
-import { processWhatsApp } from "../lib/whatsapp.js";
+import { processWhatsApp, type PairMode } from "../lib/whatsapp.js";
+import { normalizePhone } from "../lib/phone.js";
+import { logger } from "../lib/logger.js";
 
 const router = Router();
 
@@ -174,25 +176,39 @@ router.post("/verify-code", (req: Request, res: Response) => {
 });
 
 router.post("/start", requireActiveAccess, upload.single("image"), async (req: Request, res: Response) => {
-  const { phone, socketId } = req.body as { phone: string; socketId: string };
+  const { phone, socketId, mode } = req.body as { phone?: string; socketId?: string; mode?: string };
   const file = req.file;
+  const pairMode: PairMode = mode === "pairing" ? "pairing" : "qr";
 
   if (!file) {
     res.status(400).json({ error: "No image uploaded" });
     return;
   }
 
-  if (!phone || !socketId) {
-    res.status(400).json({ error: "Missing phone or socketId" });
+  if (!socketId) {
+    if (file.path) fs.unlink(file.path, () => {});
+    res.status(400).json({ error: "Missing socketId — refresh the page and try again." });
     return;
   }
 
-  res.json({ success: true });
+  let normalizedPhone: string | undefined;
+  if (pairMode === "pairing") {
+    const parsed = normalizePhone(phone ?? "");
+    if (!parsed.ok) {
+      if (file.path) fs.unlink(file.path, () => {});
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    normalizedPhone = parsed.phone;
+  }
+
+  res.json({ success: true, mode: pairMode });
 
   if (!io) return;
 
-  const cleanPhone = phone.replace(/\D/g, "");
-  processWhatsApp({ phone: cleanPhone, filePath: file.path, socketId, io });
+  processWhatsApp({ mode: pairMode, phone: normalizedPhone, filePath: file.path, socketId, io }).catch((err) => {
+    logger.error({ err: String(err) }, "[whatsapp] unhandled flow error");
+  });
 });
 
 export default router;

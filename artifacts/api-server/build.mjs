@@ -3,16 +3,30 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build as esbuild } from "esbuild";
 import esbuildPluginPino from "esbuild-plugin-pino";
-import { rm } from "node:fs/promises";
+import { copyFile, mkdir, rm } from "node:fs/promises";
 
 // Plugins (e.g. 'esbuild-plugin-pino') may use `require` to resolve dependencies
 globalThis.require = createRequire(import.meta.url);
 
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * Socket.IO's own client-file serving resolves paths relative to __dirname, which
+ * breaks inside the bundled dist/. Instead we copy the exact client build that
+ * matches the installed socket.io into public/vendor/ and load it as a static file.
+ */
+async function vendorSocketIoClient() {
+  const src = path.join(artifactDir, "node_modules", "socket.io", "client-dist", "socket.io.min.js");
+  const destDir = path.resolve(artifactDir, "public", "vendor");
+  await mkdir(destDir, { recursive: true });
+  await copyFile(src, path.join(destDir, "socket.io.min.js"));
+  console.log("vendored socket.io client -> public/vendor/socket.io.min.js");
+}
+
 async function buildAll() {
   const distDir = path.resolve(artifactDir, "dist");
   await rm(distDir, { recursive: true, force: true });
+  await vendorSocketIoClient();
 
   await esbuild({
     entryPoints: [path.resolve(artifactDir, "src/index.ts")],

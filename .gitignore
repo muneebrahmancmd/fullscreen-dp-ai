@@ -69,3 +69,7 @@ artifacts/api-server/uploads/*
 !artifacts/api-server/uploads/.gitkeep
 attached_assets/
 .agents/
+
+# WhatsApp/unit test build output
+.test-build/
+artifacts/api-server/public/vendor/
