@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { extractSampledFrames, processGifDp, sampledIndices } from "../src/lib/gif-dp.js";
+import { extractSampledFrames, processGifDp, sampledIndices, planLoopFrames, selectDistinctIndices, frameDistance, rateLimitPenaltyMs, hashChanged, DISTINCT_MIN_DIFF, LOOP_INTERVAL_START_MS, MAX_ATTEMPTS_PER_60S } from "../src/lib/gif-dp.js";
 import { friendlyError, startLinkAttempt, type LinkSocket } from "../src/lib/whatsapp.js";
 
 const FIX = path.join(process.cwd(), "test", "fixtures");
@@ -140,86 +140,146 @@ async function sizeOf(buf: Buffer): Promise<string> {
   return `${m.width}x${m.height}`;
 }
 
-/** Expected frame colours in the order they are sampled from the fixture. */
+/** Expected frame colours: the same distinct frames the loop plans (planLoopFrames), in order. */
 async function expectedColours(n: number): Promise<string[]> {
   const gif = await processGifDp(fx("anim-6s.gif"));
-  const frames = await extractSampledFrames(gif.source, sampledIndices(gif.keep, n), 405, 720);
+  const plan = await planLoopFrames(gif.source, gif.keep, n, 405, 720);
   const out: string[] = [];
-  for (const f of frames) out.push(await colourOf(f));
+  for (const f of plan.frames) out.push(await colourOf(f));
   return out;
 }
 
-// ── Sampling and frame extraction (pure / real sharp) ──────────────────────
+const SESSION_ENDS = (sent: { event: string; payload: any }[]) => sessionOf(sent).filter((x) => x.state !== "waiting");
 
-test("sampledIndices: at most N frames, evenly spread, first and last included", () => {
-  assert.deepEqual(sampledIndices(40, 4), [0, 13, 26, 39]);
-  assert.deepEqual(sampledIndices(4, 4), [0, 1, 2, 3]);
-  assert.deepEqual(sampledIndices(2, 4), [0, 1]);
-  assert.deepEqual(sampledIndices(1, 4), [0]);
-  assert.deepEqual(sampledIndices(6, 4), [0, 2, 3, 5]);
-  assert.equal(sampledIndices(100, 4).length, 4);
-  assert.equal(sampledIndices(100).length, 10, "loop default is 10 frames");
+// ── Pure pacing / distinctness / viewer-hash logic ─────────────────────────
+
+test("pacing penalty: 60 s, then 120 s, capped at 120 s; no penalty without a limit", () => {
+  assert.equal(rateLimitPenaltyMs(0), 0);
+  assert.equal(rateLimitPenaltyMs(1), 60_000);
+  assert.equal(rateLimitPenaltyMs(2), 120_000);
+  assert.equal(rateLimitPenaltyMs(3), 120_000, "capped");
+  assert.equal(LOOP_INTERVAL_START_MS, 15_000, "base cadence 15 s");
 });
 
-test("frame extraction: sampled pages come out in order, 405x720 JPEG", async () => {
+test("viewer-check hash logic: first check is a change, same hash is not, different hash is", () => {
+  assert.equal(hashChanged(null, "aaaa"), true);
+  assert.equal(hashChanged("aaaa", "aaaa"), false);
+  assert.equal(hashChanged("aaaa", "bbbb"), true);
+});
+
+test("distinct selection skips near-duplicate frames and keeps order", () => {
+  const sig = (v: number) => Buffer.alloc(1024, v);
+  // 0 and 1 are near-duplicates (diff 2), 2 is different, 3 duplicates 2, 4 is different again
+  const sigs = [sig(100), sig(102), sig(200), sig(201), sig(50)];
+  const { picked, minPairDiff } = selectDistinctIndices(sigs, 10, DISTINCT_MIN_DIFF);
+  assert.deepEqual(picked, [0, 2, 4]);
+  assert.ok(minPairDiff >= DISTINCT_MIN_DIFF);
+  assert.equal(frameDistance(sig(7), sig(7)), 0);
+});
+
+test("planLoopFrames on the fixture: distinct JPEG frames, 405x720, no duplicate frame hashes", async () => {
   const gif = await processGifDp(fx("anim-6s.gif"));
-  const frames = await extractSampledFrames(gif.source, sampledIndices(gif.keep, 4), 405, 720);
-  assert.equal(frames.length, 4);
-  const colours: string[] = [];
-  for (const f of frames) colours.push(await colourOf(f));
-  assert.deepEqual(colours, ["red", "green", "blue", "yellow"]);
-  assert.equal(await sizeOf(frames[0]!), "405x720");
+  const plan = await planLoopFrames(gif.source, gif.keep, 10, 405, 720);
+  assert.ok(plan.frames.length >= 2, "at least 2 distinct frames");
+  assert.equal(new Set(plan.frameHashes).size, plan.frames.length, "no duplicate frames");
+  assert.ok(plan.minPairDiff >= DISTINCT_MIN_DIFF, "every kept pair differs");
+  assert.equal(await sizeOf(plan.frames[0]!), "405x720");
 });
 
-// ── Live loop ──────────────────────────────────────────────────────────────
+// ── Live loop: pacing, rate limits, viewer checks, session length ──────────
 
-test("preview state: loop plan is 8–12 frames (10 default), every upload is a 405x720 JPEG (no GIF/WebP)", async () => {
-  const { sock, sent } = await run(() => "ok", { gifSessionMs: 20_000 });
-  const plan = (await processGifDp(fx("anim-6s.gif"))).keep;
-  const n = Math.min(10, plan);
+test("preview state: loop uses only distinct frames; every upload is a 405x720 JPEG (no GIF/WebP)", async () => {
+  const { sock, sent } = await run(() => "ok", { gifSessionMs: 60_000 });
+  const gif = await processGifDp(fx("anim-6s.gif"));
+  const plan = await planLoopFrames(gif.source, gif.keep, 10, 405, 720);
   const s = successOf(sent);
-  assert.equal(s.framesPerLoop, n);
-  assert.ok(n >= 8 || plan < 8, "8–12 frames when the GIF has them");
+  assert.equal(s.framesPerLoop, plan.frames.length);
+  assert.equal(s.distinctFrames, plan.frames.length);
   assert.ok(sock.uploads.every((u) => u.kind === "jpeg"), "no GIF or WebP upload");
   assert.equal(await sizeOf(sock.uploads[0]!.bytes), "405x720");
 });
 
-test("loop cycles the sampled frames in order: colour sequence repeats frame 1..N, then starts again", async () => {
-  const { sock, outcome } = await run(() => "ok", { gifSessionMs: 40_000 });
+test("loop cycles the distinct frames in order: colour sequence repeats frame 1..N, then starts again", async () => {
+  const { sock, outcome } = await run(() => "ok", { gifSessionMs: 150_000 });
   assert.equal(outcome.ok, true);
   const want = await expectedColours(10);
   const got: string[] = [];
   for (const u of sock.uploads) got.push(await colourOf(u.bytes));
-  assert.ok(got.length > want.length, "more uploads than one pass: the loop repeats");
+  assert.ok(got.length > want.length, "more uploads than one pass: the loop repeats (" + got.length + " uploads, " + want.length + " frames)");
   for (let i = 0; i < got.length; i++) assert.equal(got[i], want[i % want.length], "upload " + (i + 1) + " is frame " + ((i % want.length) + 1));
 });
 
-test("interval starts at 2750 ms between frames", async () => {
-  const { sock } = await run(() => "ok", { gifSessionMs: 20_000 });
+test("pacing: base cadence is 15 s between changes", async () => {
+  const { sock } = await run(() => "ok", { gifSessionMs: 120_000 });
   const gaps: number[] = [];
   for (let i = 1; i < sock.times.length; i++) gaps.push(sock.times[i]! - sock.times[i - 1]!);
   assert.ok(gaps.length >= 5);
-  assert.ok(gaps.every((g) => g === 2750), "all gaps 2750 ms: " + gaps.slice(0, 5).join(","));
+  assert.ok(gaps.every((g) => g === 15_000), "all gaps 15000 ms: " + gaps.slice(0, 6).join(","));
 });
 
-test("rate-overlimit backs off 20 s, resumes on the SAME frame, interval +250 ms", async () => {
-  const { sock, sent, outcome } = await run((n) => (n === 3 ? "rate-overlimit" : "ok"), { gifSessionMs: 60_000 });
+test("pacing invariant (worst case): every upload rate-limited after frame 2 → never more than 5 attempts in any 60 s window, all gaps ≥ 15 s, 600 s session", async () => {
+  const { sock, outcome, sent } = await run((n) => (n >= 3 ? "rate-overlimit" : "ok"));
   assert.equal(outcome.ok, true);
-  const gapAfterLimit = sock.times[3]! - sock.times[2]!;
-  assert.ok(gapAfterLimit >= 20_000, "pause of at least 20 s after rate-overlimit, got " + gapAfterLimit);
-  assert.deepEqual(sock.uploads[3]!.bytes, sock.uploads[2]!.bytes, "resumed on the same frame (frame 3 again)");
-  assert.equal(sock.times[4]! - sock.times[3]!, 3000, "interval +250 ms after the limit");
+  const t = sock.times;
+  for (let i = 1; i < t.length; i++) assert.ok(t[i]! - t[i - 1]! >= 15_000, "gap " + i + " ≥ 15 s");
+  for (let i = 0; i < t.length; i++) {
+    const inWindow = t.filter((x) => x >= t[i]! && x < t[i]! + 60_000).length;
+    assert.ok(inWindow <= MAX_ATTEMPTS_PER_60S, "window from attempt " + i + " has " + inWindow + " attempts (max " + MAX_ATTEMPTS_PER_60S + ")");
+  }
   const s = successOf(sent);
-  assert.equal(s.rateLimits, 1);
-  assert.equal(s.reason, "time-limit");
-  assert.equal(sock.logoutCalls, 1);
+  assert.equal(s.sessionSeconds, 600, "session runs the full 600 s");
+  assert.ok(s.rateLimits > 3, "rate limits were hit and paced");
 });
 
-test("rate-overlimit before frame 1: one 20 s backoff, then the session still starts", async () => {
-  const { sock, sent, outcome } = await run((n) => (n === 1 ? "rate-overlimit" : "ok"), { gifSessionMs: 20_000 });
+test("rate-overlimit adaptive pacing: hold the SAME frame 60 s, then 120 s, then resume at 15 s", async () => {
+  const { sock, sent, outcome } = await run((n) => (n === 3 || n === 4 ? "rate-overlimit" : "ok"), { gifSessionMs: 300_000 });
   assert.equal(outcome.ok, true);
-  assert.ok(sock.times[1]! - sock.times[0]! >= 20_000, "20 s before the retry");
-  assert.equal(successOf(sent).framesAccepted > 1, true);
+  assert.equal(sock.times[3]! - sock.times[2]!, 60_000, "first penalty 60 s");
+  assert.equal(sock.times[4]! - sock.times[3]!, 120_000, "second penalty 120 s");
+  assert.equal(sock.times[5]! - sock.times[4]!, 15_000, "back to 15 s after acceptance");
+  assert.deepEqual(sock.uploads[2]!.bytes, sock.uploads[3]!.bytes, "same frame held (3rd upload)");
+  assert.deepEqual(sock.uploads[3]!.bytes, sock.uploads[4]!.bytes, "same frame held (4th upload)");
+  assert.equal(successOf(sent).rateLimits, 2);
+});
+
+test("rate-overlimit before frame 1: holds frame 1 for 60 s, then the session starts", async () => {
+  const { sock, sent, outcome } = await run((n) => (n === 1 ? "rate-overlimit" : "ok"), { gifSessionMs: 120_000 });
+  assert.equal(outcome.ok, true);
+  assert.ok(sock.times[1]! - sock.times[0]! >= 60_000, "60 s before the retry of frame 1");
+  assert.ok(successOf(sent).framesAccepted > 1);
+});
+
+test("waiting state carries the next-change countdown and the limited flag", async () => {
+  const { sent } = await run((n) => (n === 3 ? "rate-overlimit" : "ok"), { gifSessionMs: 120_000 });
+  const waits = events(sent, "gif-session").filter((x) => x.state === "waiting");
+  assert.ok(waits.length >= 3);
+  assert.equal(waits[0].nextInMs, 15_000);
+  assert.ok(waits.some((w) => w.limited === true && w.nextInMs === 60_000), "limited wait shows the 60 s hold");
+});
+
+test("viewer check: every accepted frame fetches the stored picture and records changed=true when it differs", async () => {
+  let k = 0;
+  const { sent } = await run(() => "ok", {
+    gifSessionMs: 60_000,
+    viewerFetch: async () => Buffer.from("picture-" + ++k),
+  });
+  const s = successOf(sent);
+  assert.ok(s.viewerChanged >= 4, "changed on every check: " + s.viewerChanged);
+  assert.equal(s.viewerSame, 0);
+  assert.equal(s.viewerUnavailable, 0);
+});
+
+test("viewer check: identical stored bytes are reported as unchanged (same-hash case is visible, not silent)", async () => {
+  const { sent } = await run(() => "ok", { gifSessionMs: 60_000, viewerFetch: async () => Buffer.from("same") });
+  const s = successOf(sent);
+  assert.equal(s.viewerChanged, 1, "only the first check counts as a change");
+  assert.ok(s.viewerSame >= 3);
+});
+
+test("viewer check unavailable (no profile URL): loop still runs, count reported", async () => {
+  const { sent, outcome } = await run(() => "ok", { gifSessionMs: 60_000 });
+  assert.equal(outcome.ok, true);
+  assert.ok(successOf(sent).viewerUnavailable >= 1);
 });
 
 test("Stop button ends the loop, success is shown, then auto-unlink", async () => {
@@ -227,7 +287,7 @@ test("Stop button ends the loop, success is shown, then auto-unlink", async () =
   const { sock, sent, outcome } = await run((n) => {
     if (n === 3) stopGifSession("sock-ROUTE");
     return "ok";
-  }, { gifSessionMs: 150_000 });
+  }, { gifSessionMs: 600_000 });
   assert.equal(outcome.ok, true);
   assert.equal(sock.uploads.length, 3, "no frame is sent after Stop");
   const s = successOf(sent);
@@ -237,12 +297,12 @@ test("Stop button ends the loop, success is shown, then auto-unlink", async () =
   assert.equal(sock.logoutCalls, 1, "auto-unlink after Stop");
 });
 
-test("session timeout (20 s) ends the loop, success is shown, then auto-unlink", async () => {
-  const { sock, sent, outcome } = await run(() => "ok", { gifSessionMs: 20_000 });
+test("session timeout (60 s) ends the loop, success is shown, then auto-unlink", async () => {
+  const { sock, sent, outcome } = await run(() => "ok", { gifSessionMs: 60_000 });
   assert.equal(outcome.ok, true);
   const s = successOf(sent);
   assert.equal(s.reason, "time-limit");
-  assert.ok(s.sessionSeconds >= 20 && s.sessionSeconds <= 21, "session ran about 20 s: " + s.sessionSeconds);
+  assert.ok(s.sessionSeconds >= 60 && s.sessionSeconds <= 61, "session ran about 60 s: " + s.sessionSeconds);
   assert.equal(sock.logoutCalls, 1);
 });
 
@@ -252,13 +312,13 @@ test("session length is capped at 600 s even if more is requested", async () => 
   assert.equal(successOf(sent).sessionSeconds, 600);
 });
 
-test("default session is 150 s", async () => {
+test("default session is 600 s (10 minutes)", async () => {
   const { sent } = await run(() => "ok");
-  assert.equal(successOf(sent).sessionSeconds, 150);
+  assert.equal(successOf(sent).sessionSeconds, 600);
 });
 
 test("3 refusals in a row end the session with a partial success and unlink", async () => {
-  const { sock, sent, outcome } = await run((n) => (n <= 2 ? "ok" : "not-acceptable"), { gifSessionMs: 150_000 });
+  const { sock, sent, outcome } = await run((n) => (n <= 2 ? "ok" : "not-acceptable"), { gifSessionMs: 600_000 });
   assert.equal(outcome.ok, true);
   assert.equal(sock.uploads.length, 5, "2 accepted + 3 refused, then stop");
   const s = successOf(sent);
@@ -280,7 +340,7 @@ test("first frame refused: clear failure, no loop, device still unlinked", async
 });
 
 test("a hung upload times out and counts as a refused frame (no hang)", async () => {
-  const { sock, sent, outcome } = await run((n) => (n === 4 ? "hang" : "ok"), { gifSessionMs: 20_000 });
+  const { sock, sent, outcome } = await run((n) => (n === 4 ? "hang" : "ok"), { gifSessionMs: 120_000 });
   assert.equal(outcome.ok, true);
   assert.ok(sock.uploads.length > 4);
   assert.equal(successOf(sent).framesRefused, 1);
@@ -290,7 +350,7 @@ test("cancel during the loop: nothing more is sent, no success", async () => {
   const { sock, sent, outcome } = await run((n) => {
     if (n === 3) void currentAttempt!.cancel();
     return "ok";
-  }, { gifSessionMs: 150_000 });
+  }, { gifSessionMs: 600_000 });
   assert.equal(outcome.ok, false);
   assert.equal(sock.uploads.length, 3);
   assert.equal(events(sent, "success").length, 0);
@@ -316,7 +376,7 @@ async function assertRecoveredLoop(r: Awaited<ReturnType<typeof run>>) {
 }
 
 test("REGRESSION (QR scan): 515 after the scan, gen2 opens, loop frame 1 accepted, progress past 65, loop continues", async () => {
-  const r = await run(() => "ok", { mode: "qr", gifSessionMs: 20_000 }, (s, idx) => {
+  const r = await run(() => "ok", { mode: "qr", gifSessionMs: 60_000 }, (s, idx) => {
     if (idx === 0) {
       s.emit("connection.update", { qr: "test-qr-payload" });
       s.emit("connection.update", { isNewLogin: true });
@@ -329,7 +389,7 @@ test("REGRESSION (QR scan): 515 after the scan, gen2 opens, loop frame 1 accepte
 });
 
 test("REGRESSION (pairing code accepted): authenticated -> 515 -> gen2 open -> loop frame 1 accepted, progress past 65", async () => {
-  const r = await run(() => "ok", { mode: "pairing", phone: "923001234567", gifSessionMs: 20_000 }, (s, idx) => {
+  const r = await run(() => "ok", { mode: "pairing", phone: "923001234567", gifSessionMs: 60_000 }, (s, idx) => {
     if (idx === 0) {
       s.emit("connection.update", { qr: "test-pair-payload" });
       s.emit("connection.update", { isNewLogin: true });
@@ -350,15 +410,14 @@ test("transient close mid-loop (428): only that socket ends; gen2 resumes on the
       return "closed";
     }
     return "ok";
-  }, { gifSessionMs: 40_000 });
+  }, { gifSessionMs: 150_000 });
   assert.equal(r.outcome.ok, true);
   assert.equal(r.socks.length, 2);
   const gen1 = r.socks[0]!;
   const gen2 = r.socks[1]!;
   assert.equal(gen1.uploads.length, 4, "gen1 sent frames 1–3, then the 4th closed");
   assert.deepEqual(gen2.uploads[0]!.bytes, gen1.uploads[3]!.bytes, "gen2 retries the same frame (4th) first");
-  const sess = events(r.sent, "gif-session");
-  const rec = sess.find((x) => x.state === "reconnecting");
+  const rec = events(r.sent, "gif-session").find((x) => x.state === "reconnecting");
   assert.ok(rec, "reconnecting state emitted (countdown stays on the page)");
   assert.equal(rec.reconnect, 1);
   const pctAfter = events(r.sent, "progress").map((p) => p.percent as number);
@@ -372,14 +431,14 @@ test("reconnects are capped: a socket that closes on every frame ends the sessio
   const r = await run((_n, s) => {
     s.emit("connection.update", CLOSE(428));
     return "closed";
-  }, { gifSessionMs: 150_000 });
+  }, { gifSessionMs: 600_000 });
   assert.equal(r.outcome.ok, false);
   assert.equal((r.outcome as { err: { kind?: string } }).err.kind, "disconnected");
   assert.equal(r.socks.length, 6, "1 socket + GIF_MAX_RECONNECTS (5) reconnects, then stop");
   assert.equal(events(r.sent, "success").length, 0);
 });
 
-test("Stop during the live session unlinks once; a closed socket never reports success", async () => {
+test("Stop during a reconnect-free session after a transient close unlinks once; a closed socket never reports success", async () => {
   const { stopGifSession } = await import("../src/lib/whatsapp.js");
   let closedOnce = false;
   const r = await run((n, s) => {
@@ -390,7 +449,7 @@ test("Stop during the live session unlinks once; a closed socket never reports s
     }
     if (n === 6) stopGifSession("sock-ROUTE");
     return "ok";
-  }, { gifSessionMs: 150_000 });
+  }, { gifSessionMs: 600_000 });
   assert.equal(r.outcome.ok, true);
   assert.equal(successOf(r.sent).reason, "stopped");
   assert.equal(r.socks[r.socks.length - 1]!.logoutCalls, 1);
@@ -400,25 +459,25 @@ test("cancel (browser disconnect) mid-loop: no success, no reconnect", async () 
   const r = await run((n) => {
     if (n === 3) void currentAttempt!.cancel("browser-disconnect");
     return "ok";
-  }, { gifSessionMs: 150_000 });
+  }, { gifSessionMs: 600_000 });
   assert.equal(r.outcome.ok, false);
   assert.equal(r.socks.length, 1, "no new socket after a browser disconnect");
   assert.equal(events(r.sent, "success").length, 0);
 });
 
 test("progress and countdown update on every frame; never stuck at 65 after the loop starts", async () => {
-  const { sent } = await run(() => "ok", { gifSessionMs: 20_000 });
+  const { sent } = await run(() => "ok", { gifSessionMs: 60_000 });
   const pct = events(sent, "progress").map((p) => p.percent as number);
   assert.equal(pct[0], 65);
   assert.ok(pct.slice(1, -1).every((p) => p >= 70 && p <= 95), "loop progress 70–95");
   assert.equal(pct[pct.length - 1], 100);
-  const sess = sessionOf(sent);
-  assert.ok(sess.length >= 8, "a gif-session event per frame");
-  assert.ok(sess.every((x) => typeof x.endsAt === "number" && x.sessionMs === 20_000));
+  const sess = SESSION_ENDS(sent);
+  assert.ok(sess.length >= 3, "a live gif-session event per frame");
+  assert.ok(sess.every((x) => typeof x.endsAt === "number" && x.sessionMs === 60_000));
 });
 
 test("picture flow is untouched: picture mode does not go through the GIF loop", async () => {
-  // picture-mode tests live in gif-dp.test.ts and the picture branch; this asserts the GIF loop is GIF-only.
-  const { sent } = await run(() => "ok", { gifSessionMs: 20_000 });
+  // picture-mode tests live in whatsapp.test.ts (unchanged); this asserts the GIF loop is GIF-only.
+  const { sent } = await run(() => "ok", { gifSessionMs: 60_000 });
   assert.ok(sent.some((e) => e.event === "gif-session"));
 });

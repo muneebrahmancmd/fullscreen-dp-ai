@@ -469,6 +469,8 @@
     .gif-session { display:none; margin:14px 0; padding:14px; border-radius:12px; background:#f0fdf4; border:1px solid #25d366; text-align:center; color:#06210f; }
     .gif-session-title { font-weight:700; margin:0 0 6px; color:#06210f; }
     .gif-session-meta { font-size:13px; color:#1f2937; margin:4px 0; }
+    .gif-session-guide { font-size:13px; color:#06210f; margin:6px 0 2px; }
+    .gif-next { font-size:15px; font-weight:700; color:#06210f; margin:2px 0 6px; }
     .gif-countdown { font-size:28px; font-weight:800; font-variant-numeric:tabular-nums; margin:6px 0; color:#06210f; }
     .gif-stop-btn { margin-top:6px; padding:10px 18px; border:0; border-radius:10px; background:#d93025; color:#fff; font-weight:700; cursor:pointer; }
     .gif-stop-btn:disabled { opacity:.5; cursor:default; }
@@ -557,7 +559,9 @@
 
     <div class="gif-session" id="gifSession" role="status" aria-live="polite">
       <p class="gif-session-title">GIF is animating live on your profile — keep this page open</p>
+      <p class="gif-session-guide">WhatsApp changes your picture about every 15 seconds while it allows it. Check your profile from another phone. The animation stops when you press Stop or the session ends, and your picture then rests on the last frame.</p>
       <div class="gif-countdown" id="gifCountdown">--:--</div>
+      <div class="gif-next" id="gifNext"></div>
       <p class="gif-session-meta" id="gifSessionMeta"></p>
       <button type="button" class="gif-stop-btn" id="gifStopBtn">Stop</button>
     </div>
@@ -641,6 +645,9 @@
     let previewObjectUrl = null;
     let sessionEndsAt = 0;
     let sessionTicker = null;
+    let sessionNextAt = 0;
+    let sessionLimited = false;
+    let sessionViewer = { changed: 0, same: 0 };
 
     // Minimal GIF reader for the preview only: frame count and total duration from the header blocks.
     function parseGifInfo(dataUrl) {
@@ -688,11 +695,12 @@
       document.getElementById('gifStopBtn').disabled = false;
       document.getElementById('gifStopBtn').textContent = 'Stop';
       if (typeof p.endsAt === 'number') sessionEndsAt = p.endsAt;
+      if (typeof p.nextAt === 'number') sessionNextAt = p.nextAt;
+      sessionLimited = p.limited === true;
+      if (typeof p.viewerChanged === 'number') sessionViewer = { changed: p.viewerChanged, same: p.viewerSame || 0 };
       const meta = p.state === 'reconnecting'
         ? 'Connection dropped and reconnecting: resuming on frame ' + p.frame + ' of ' + p.framesPerLoop + ' (the session countdown keeps running).'
-        : p.state === 'paused'
-        ? 'WhatsApp is limiting changes: paused, resumes in ' + Math.ceil((p.resumeInMs || 0) / 1000) + ' s. Frame ' + p.frame + ' of ' + p.framesPerLoop + '.'
-        : 'Frame ' + p.frame + ' of ' + p.framesPerLoop + ' (loop ' + p.loop + ') · ' + p.framesAccepted + ' frames set so far';
+        : 'Frame ' + ((p.frame) || '–') + ' of ' + p.framesPerLoop + (p.loop ? ' (loop ' + p.loop + ')' : '') + ' · ' + p.framesAccepted + ' frame changes set · viewer check: ' + sessionViewer.changed + ' showed a new picture';
       document.getElementById('gifSessionMeta').textContent = meta;
       if (!sessionTicker) sessionTicker = setInterval(tickSession, 250);
       tickSession();
@@ -701,6 +709,10 @@
       const left = Math.max(0, sessionEndsAt - Date.now());
       const s = Math.ceil(left / 1000);
       document.getElementById('gifCountdown').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      const next = Math.max(0, Math.ceil((sessionNextAt - Date.now()) / 1000));
+      document.getElementById('gifNext').textContent = sessionNextAt
+        ? (sessionLimited ? 'WhatsApp is limiting picture changes: holding this frame, next try in ' + next + ' s' : 'Next frame in ' + next + ' s')
+        : '';
     }
     function hideGifSession() {
       document.getElementById('gifSession').style.display = 'none';
@@ -948,8 +960,11 @@
       const el = document.getElementById('gifNote');
       if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
       if (p.method === 'gif-loop') {
-        const stopped = p.reason === 'stopped' ? ' You stopped it early.' : p.reason === 'refused' ? ' WhatsApp refused frames repeatedly, so the session ended early.' : '';
-        el.textContent = 'Animated live for ' + p.sessionSeconds + ' s: ' + p.framesAccepted + ' frames were set in a loop of ' + p.framesPerLoop + ' (' + p.loops + ' full loops).' + stopped + ' The animation runs only while this session is live. After the session, this device is unlinked and your DP rests on the last frame. WhatsApp rejects animated GIF/WebP profile pictures (not-acceptable), so the live loop is the only animated route.';
+        const stopped = p.reason === 'stopped' ? ' You stopped it early.' : p.reason === 'refused' ? ' WhatsApp refused frame changes repeatedly, so the session ended early.' : '';
+        const viewer = (p.viewerChanged || 0) > 0
+          ? 'Viewer check: ' + p.viewerChanged + ' checks of your stored picture showed a new frame.'
+          : 'Viewer check: no change was confirmed on the stored picture, so check your profile from another phone.';
+        el.textContent = 'Animated live for ' + p.sessionSeconds + ' s: ' + p.framesAccepted + ' frame changes were set, looping ' + p.framesPerLoop + ' distinct frames. WhatsApp limits how often a profile picture can change, so changes came about every ' + (p.changeIntervalSeconds || 15) + ' s and were held longer when WhatsApp limited them (' + (p.rateLimits || 0) + ' limits).' + stopped + ' ' + viewer + ' The animation runs only while this session is live. After it ends, this device is unlinked and your DP rests on the last frame. WhatsApp rejects animated GIF/WebP profile pictures (not-acceptable), so this live loop is the only animated route.';
       }
       else if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
       else if (p.method === 'animated-webp') el.textContent = 'Method: animated WebP (accepted by WhatsApp). Open your profile to see whether it animates.';
