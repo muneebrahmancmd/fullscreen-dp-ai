@@ -243,7 +243,8 @@ export async function fetchStoredPictureBytes(sock: LinkSocket, jid: string): Pr
   if (!sock.profilePictureUrl) return null;
   const url = await sock.profilePictureUrl(jid, "image", 10_000).catch(() => undefined);
   if (!url) return null;
-  const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  // Fresh copy every time: a cached CDN response would falsely report changed=false.
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000), cache: "no-store", headers: { "Cache-Control": "no-cache", Pragma: "no-cache" } });
   if (!res.ok) throw new Error("http " + res.status);
   return Buffer.from(await res.arrayBuffer());
 }
