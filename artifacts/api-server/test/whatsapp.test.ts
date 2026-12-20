@@ -173,15 +173,35 @@ test("initialize() rejection surfaces as a failure", async () => {
   await assert.rejects(done, /Failed to launch/);
 });
 
-test("overall timeout fires when the user never approves", async () => {
+test("start budget fires when WhatsApp Web never reaches a QR/code", async () => {
   const client = new EventEmitter();
   const { io } = fakeIo();
   const done = attachFlowListeners(client, {
     io,
     socketId: "sock-F",
     mode: "qr",
-    timeoutMs: 30,
+    startBudgetMs: 30,
+    approvalBudgetMs: 30,
+    tickMs: 1000,
+    probe: async () => "page url=about:blank",
     start: async () => {},
+  });
+  await assert.rejects(done, (err: unknown) => (err as WaFlowError).kind === "start_timeout");
+});
+
+test("approval budget fires when the user never approves after the QR is shown", async () => {
+  const client = new EventEmitter();
+  const { io } = fakeIo();
+  const done = attachFlowListeners(client, {
+    io,
+    socketId: "sock-G",
+    mode: "qr",
+    startBudgetMs: 5000,
+    approvalBudgetMs: 30,
+    tickMs: 1000,
+    start: async () => {
+      client.emit("authenticated");
+    },
   });
   await assert.rejects(done, (err: unknown) => (err as WaFlowError).kind === "timeout");
 });
