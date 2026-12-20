@@ -5,14 +5,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { buildAnimatedWebp, extractFrameJpegs, frameIntervalMs, processGifDp } from "../src/lib/gif-dp.js";
+import { extractSampledFrames, processGifDp, sampledIndices } from "../src/lib/gif-dp.js";
 import { friendlyError, startLinkAttempt, type LinkSocket } from "../src/lib/whatsapp.js";
 
 const FIX = path.join(process.cwd(), "test", "fixtures");
 const fx = (name: string) => path.join(FIX, name);
 const tick = () => new Promise((r) => setTimeout(r, 5));
 
-/** Fake socket: every profile-picture IQ is recorded; `accept(uploadNo, kind)` decides WhatsApp's answer. */
+type Resp = "ok" | "not-acceptable" | "rate-overlimit" | "hang" | "error" | "closed";
+
+/** Fake socket. `respond(uploadNo, sock)` decides WhatsApp's answer to each profile-picture IQ. */
 class RouteSock extends EventEmitter implements LinkSocket {
   ev = { on: (e: string, fn: (...a: any[]) => void) => this.on(e, fn) };
   user = { id: "923001234567:12@s.whatsapp.net" };
@@ -20,7 +22,7 @@ class RouteSock extends EventEmitter implements LinkSocket {
   uploads: { kind: string; bytes: Buffer }[] = [];
   acks = 0;
   logoutCalls = 0;
-  constructor(private accept: (uploadNo: number, kind: string) => boolean) {
+  constructor(private respond: (n: number, s: RouteSock) => Resp) {
     super();
   }
   async requestPairingCode() {
@@ -39,10 +41,14 @@ class RouteSock extends EventEmitter implements LinkSocket {
     }
     const img: Buffer = node.content.find((c: any) => c.attrs.type === "image").content;
     const head = img.subarray(0, 4).toString("latin1");
-    const kind = head === "GIF8" ? "gif" : head === "RIFF" ? "webp" : "jpeg";
-    this.uploads.push({ kind, bytes: img });
-    if (!this.accept(this.uploads.length, kind)) throw new Error("not-acceptable");
-    return {};
+    this.uploads.push({ kind: head === "GIF8" ? "gif" : head === "RIFF" ? "webp" : "jpeg", bytes: img });
+    const r = this.respond(this.uploads.length, this);
+    if (r === "ok") return {};
+    if (r === "hang") return new Promise(() => {}); // never answers: the 15 s limit (shortened in tests) must fire
+    if (r === "not-acceptable") throw new Error("not-acceptable");
+    if (r === "rate-overlimit") throw new Error("rate-overlimit");
+    if (r === "closed") throw new Error("Connection Closed");
+    throw new Error("socket write failed");
   }
   async logout() {
     this.logoutCalls++;
@@ -51,13 +57,15 @@ class RouteSock extends EventEmitter implements LinkSocket {
   end() {}
 }
 
-async function runGif(accept: (uploadNo: number, kind: string) => boolean) {
+let currentAttempt: { cancel(): Promise<void> } | undefined;
+
+async function run(respond: (n: number, s: RouteSock) => Resp, extra: Record<string, unknown> = {}) {
   const gif = await processGifDp(fx("anim-6s.gif"));
   const sent: { event: string; payload: any }[] = [];
   const io = { to: () => ({ emit: (event: string, payload?: unknown) => sent.push({ event, payload }) }) };
   const sleeps: number[] = [];
   let sock: RouteSock | undefined;
-  const a = startLinkAttempt({
+  currentAttempt = startLinkAttempt({
     socketId: "sock-ROUTE",
     mode: "qr",
     image: Buffer.alloc(0),
@@ -65,7 +73,7 @@ async function runGif(accept: (uploadNo: number, kind: string) => boolean) {
     authDir: fs.mkdtempSync(path.join(os.tmpdir(), "gif-route-")),
     io,
     makeSocket: () => {
-      sock = new RouteSock(accept);
+      sock = new RouteSock(respond);
       return sock as unknown as LinkSocket;
     },
     loadAuth: async () => ({ state: {}, saveCreds: async () => {} }),
@@ -76,118 +84,173 @@ async function runGif(accept: (uploadNo: number, kind: string) => boolean) {
       sleeps.push(ms);
     },
     verifyStoredPicture: async () => ({ animated: null, format: "unknown", frames: 0 }),
+    gifUploadTimeoutMs: 50,
+    ...extra,
   } as any);
   while (!sock) await tick();
   sock.emit("connection.update", { connection: "open" });
-  const outcome = await a.done.then(
+  const outcome = await currentAttempt.done.then(
     () => ({ ok: true as const }),
     (err: unknown) => ({ ok: false as const, err }),
   );
   return { sock: sock!, sent, sleeps, outcome, gif };
 }
 
-const successOf = (sent: { event: string; payload: any }[]) => sent.find((e) => e.event === "success")?.payload;
+const events = (sent: { event: string; payload: any }[], name: string) => sent.filter((e) => e.event === name).map((e) => e.payload);
+const successOf = (sent: { event: string; payload: any }[]) => events(sent, "success")[0];
 
-/** Dominant colour of a solid-colour test frame. */
 async function colourOf(buf: Buffer): Promise<string> {
   const { channels } = await sharp(buf).stats();
-  const [r, g, b] = channels.map((c) => c.mean);
+  const [r, g, b] = channels.map((c) => c.mean as number);
   if (r! > 200 && g! > 200 && b! < 60) return "yellow";
   if (r! > 200 && g! < 60 && b! < 60) return "red";
   if (g! > 100 && r! < 60 && b! < 60) return "green";
   if (b! > 200 && r! < 60 && g! < 60) return "blue";
-  if (r! > 200 && g! < 60 && b! > 200) return "magenta";
   return `mixed(${r},${g},${b})`;
 }
+async function sizeOf(buf: Buffer): Promise<string> {
+  const m = await sharp(buf).metadata();
+  return `${m.width}x${m.height}`;
+}
 
-test("ladder order: the animated GIF is tried first and, when accepted, nothing else is uploaded", async () => {
-  const { sock, sent, outcome } = await runGif(() => true);
-  assert.equal(outcome.ok, true);
-  assert.deepEqual(sock.uploads.map((u) => u.kind), ["gif"]);
-  assert.equal(successOf(sent).method, "gif");
-  assert.equal(sock.acks, 1, "WhatsApp acknowledged remove-companion-device");
-  assert.equal(sock.logoutCalls, 1, "auto-unlink after the accepted GIF");
+// ── Sampling and frame extraction (pure / real sharp) ──────────────────────
+
+test("sampledIndices: at most 4 frames, evenly spread, first and last included", () => {
+  assert.deepEqual(sampledIndices(40, 4), [0, 13, 26, 39]);
+  assert.deepEqual(sampledIndices(4, 4), [0, 1, 2, 3]);
+  assert.deepEqual(sampledIndices(2, 4), [0, 1]);
+  assert.deepEqual(sampledIndices(1, 4), [0]);
+  assert.deepEqual(sampledIndices(6, 4), [0, 2, 3, 5]);
+  assert.equal(sampledIndices(100, 4).length, 4);
 });
 
-test("not-acceptable on the GIF triggers animated WebP, which is accepted", async () => {
-  const { sock, sent, outcome } = await runGif((_, kind) => kind !== "gif");
+test("frame extraction: sampled pages come out in order, 405x720 JPEG", async () => {
+  const gif = await processGifDp(fx("anim-6s.gif"));
+  const frames = await extractSampledFrames(gif.source, sampledIndices(gif.keep, 4), 405, 720);
+  assert.equal(frames.length, 4);
+  const colours: string[] = [];
+  for (const f of frames) colours.push(await colourOf(f));
+  assert.deepEqual(colours, ["red", "green", "blue", "yellow"]);
+  assert.equal(await sizeOf(frames[0]!), "405x720");
+});
+
+// ── Ladder behaviour ───────────────────────────────────────────────────────
+
+test("live-refused routes are skipped: only JPEG frames are sent, 405x720, max 4, then auto-unlink", async () => {
+  const { sock, sent, outcome, sleeps } = await run(() => "ok");
   assert.equal(outcome.ok, true);
-  assert.deepEqual(sock.uploads.map((u) => u.kind), ["gif", "webp"]);
-  const webp = await sharp(sock.uploads[1]!.bytes, { animated: true }).metadata();
-  assert.equal(webp.pages, 4, "animated WebP keeps the 4 kept frames");
-  assert.equal(successOf(sent).method, "animated-webp");
+  assert.deepEqual(sock.uploads.map((u) => u.kind), ["jpeg", "jpeg", "jpeg", "jpeg"], "no GIF or WebP upload");
+  assert.equal(await sizeOf(sock.uploads[0]!.bytes), "405x720");
+  const s = successOf(sent);
+  assert.equal(s.method, "frame-cycle");
+  assert.equal(s.framesAccepted, 4);
+  assert.equal(s.framesTotal, 4);
+  assert.equal(s.partial, false);
+  assert.equal(sleeps.filter((ms) => ms === 2000).length, 3, "at least 2000 ms between DP changes");
+  assert.equal(sock.acks, 1, "WhatsApp acknowledged remove-companion-device");
+  assert.equal(sock.logoutCalls, 1, "auto-unlink after success");
+});
+
+test("frames are uploaded in GIF order and the picture rests on the last frame (no 5th DP change)", async () => {
+  const { sock } = await run(() => "ok");
+  const colours: string[] = [];
+  for (const u of sock.uploads) colours.push(await colourOf(u.bytes));
+  assert.deepEqual(colours, ["red", "green", "blue", "yellow"]);
+});
+
+test("rate-overlimit after accepted frames = SUCCESS (partial), not a failure; no rapid retry; unlink", async () => {
+  const { sock, sent, outcome } = await run((n) => (n <= 2 ? "ok" : "rate-overlimit"));
+  assert.equal(outcome.ok, true);
+  assert.equal(sock.uploads.length, 3, "frame 3 is not retried and no static upload follows");
+  const s = successOf(sent);
+  assert.equal(s.method, "frame-cycle");
+  assert.equal(s.partial, true);
+  assert.equal(s.framesAccepted, 2);
+  assert.equal(s.framesTotal, 4);
+  assert.equal(sock.logoutCalls, 1, "auto-unlink after partial success");
+});
+
+test("rate-overlimit with 0 accepted: back off once (10 s), then static fallback", async () => {
+  const { sock, sent, sleeps, outcome } = await run((n) => (n === 1 ? "rate-overlimit" : "ok"));
+  assert.equal(outcome.ok, true);
+  assert.equal(sleeps.includes(10_000), true, "one 10 s backoff");
+  assert.equal(sock.uploads.length, 2);
+  assert.equal(await sizeOf(sock.uploads[1]!.bytes), "405x720");
+  const s = successOf(sent);
+  assert.equal(s.method, "static-fallback");
+  assert.equal(s.static, true, "static is said out loud");
   assert.equal(sock.logoutCalls, 1);
 });
 
-test("WebP refused at both sizes → frame cycling: 4 frames in GIF order, one pass, back to frame 1, then unlink", async () => {
-  const { sock, sent, sleeps, outcome } = await runGif((_, kind) => kind === "jpeg");
-  assert.equal(outcome.ok, true);
-  assert.deepEqual(sock.uploads.map((u) => u.kind), ["gif", "webp", "webp", "jpeg", "jpeg", "jpeg", "jpeg", "jpeg"]);
-  const frames = sock.uploads.slice(3);
-  const colours: string[] = [];
-  for (const f of frames) colours.push(await colourOf(f.bytes));
-  assert.deepEqual(colours, ["red", "green", "blue", "yellow", "red"], "frames in GIF order, then frame 1 again");
-  const m = await sharp(frames[0]!.bytes).metadata();
-  assert.equal(`${m.width}x${m.height}`, "1080x1920", "HD 9:16 frames");
-  assert.equal(sleeps.filter((ms) => ms === 1000).length, 4, "one interval per frame change (GIF delay 1000 ms)");
-  const s = successOf(sent);
-  assert.equal(s.method, "frame-cycle");
-  assert.equal(s.frames, 4);
-  assert.equal(sock.acks, 1);
-  assert.equal(sock.logoutCalls, 1, "auto-unlink after frame cycling");
+test("rate-overlimit again on the static try: clear failure, no further uploads, still unlinked", async () => {
+  const { sock, sent, outcome } = await run(() => "rate-overlimit");
+  assert.equal(outcome.ok, false);
+  assert.equal(sock.uploads.length, 2, "one frame try, one static try, nothing more");
+  assert.equal(events(sent, "success").length, 0);
+  assert.equal(sock.logoutCalls, 1);
 });
 
-test("frame cycling falls to the 405x720 size when 1080x1920 is refused on the first frame", async () => {
-  // upload 1 GIF, 2-3 WebP, 4 JPEG 1080 frame 1 (refused), 5-8 JPEG 405 frames, 9 frame 1 again
-  const { sock, outcome } = await runGif((n, kind) => kind === "jpeg" && n !== 4);
+test("a hung upload times out and the ladder moves on (no hang)", async () => {
+  const { sock, sent, outcome } = await run((n) => (n === 1 ? "hang" : "ok"));
   assert.equal(outcome.ok, true);
-  const first405 = await sharp(sock.uploads[4]!.bytes).metadata();
-  assert.equal(`${first405.width}x${first405.height}`, "405x720");
-  assert.equal(sock.uploads.length, 9);
+  assert.equal(sock.uploads.length, 2, "timed-out frame 1 → static fallback");
+  assert.equal(successOf(sent).method, "static-fallback");
+  assert.equal(sock.logoutCalls, 1);
 });
 
-test("every animated route refused → static fallback: one best frame, reported as static", async () => {
-  // upload 6 is the static frame at 1080x1920; everything before it is refused
-  const { sock, sent, outcome } = await runGif((n) => n === 6);
+test("transient upload error is retried with backoff, then the next frame is sent", async () => {
+  const { sock, sent, sleeps, outcome } = await run((n) => (n === 1 ? "error" : "ok"));
   assert.equal(outcome.ok, true);
-  assert.equal(sock.uploads.length, 6);
-  const m = await sharp(sock.uploads[5]!.bytes).metadata();
-  assert.equal(`${m.width}x${m.height}`, "1080x1920");
-  const s = successOf(sent);
-  assert.equal(s.method, "static-fallback");
-  assert.equal(s.static, true, "static is said out loud, never silent");
-  assert.equal(sock.logoutCalls, 1, "auto-unlink after static fallback");
-  assert.equal(sock.acks, 1);
+  assert.equal(sock.uploads.length, 5, "frame 1 retried once");
+  assert.equal(sleeps.includes(1200), true, "retry backoff");
+  assert.equal(successOf(sent).framesAccepted, 4);
 });
 
-test("every route refused → clear error, no raw not-acceptable, device still unlinked", async () => {
-  const { sock, sent, outcome } = await runGif(() => false);
+test("progress is emitted on every attempt: 65, 70, 75, 80, 85, 90, 100 (never stuck)", async () => {
+  const { sent } = await run(() => "ok");
+  const pct = events(sent, "progress").map((p) => p.percent);
+  assert.deepEqual(pct, [65, 70, 75, 80, 85, 90, 100]);
+  for (const p of events(sent, "progress")) assert.ok(typeof p.message === "string" && p.message.length > 0);
+});
+
+test("cancel during the ladder: no further uploads, no success, no fallback", async () => {
+  const { sock, sent, outcome } = await run((n) => {
+    if (n === 1) void currentAttempt!.cancel();
+    return "ok";
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(sock.uploads.length, 1, "nothing is sent after cancel");
+  assert.equal(events(sent, "success").length, 0);
+});
+
+test("socket closes during the ladder: stop at once, no retries on the closed socket, no static fallback", async () => {
+  const { sock, sent, outcome } = await run((n, s) => {
+    if (n === 1) {
+      s.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 428 } } } });
+      return "closed";
+    }
+    return "ok";
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(sock.uploads.length, 1, "no retry, no static try after the socket closed");
+  assert.equal(events(sent, "success").length, 0);
+  assert.equal((outcome as { err: { kind?: string } }).err.kind, "disconnected");
+});
+
+test("ladder budget reached before any frame: falls through to the static frame, no hang", async () => {
+  const { sock, outcome } = await run(() => "ok", { gifLadderBudgetMs: 0 });
+  assert.equal(outcome.ok, true);
+  assert.equal(sock.uploads.length, 1);
+});
+
+test("every route refused: clear message without the raw code, device still unlinked", async () => {
+  const { sock, sent, outcome } = await run(() => "not-acceptable");
   assert.equal(outcome.ok, false);
   const err = (outcome as { err: unknown }).err;
   assert.equal((err as { kind?: string }).kind, "profile_failed");
   const msg = friendlyError(err);
   assert.equal(/not-acceptable/.test(msg), false, "the raw WhatsApp code is not shown to the user");
   assert.ok(msg.includes("did not accept any GIF-based picture"));
-  assert.equal(sent.some((e) => e.event === "success"), false);
-  assert.equal(sock.logoutCalls, 1, "auto-unlink on total failure");
-});
-
-test("frame extraction: one JPEG per kept frame, GIF order, 9:16", async () => {
-  const gif = await processGifDp(fx("anim-6s.gif"));
-  assert.equal(gif.keep, 4);
-  assert.equal(gif.keptDelays.length, 4);
-  const frames = await extractFrameJpegs(gif.source, gif.keep, 1080, 1920);
-  assert.equal(frames.length, 4);
-  const colours: string[] = [];
-  for (const f of frames) colours.push(await colourOf(f));
-  assert.deepEqual(colours, ["red", "green", "blue", "yellow"]);
-  const webp = await buildAnimatedWebp(gif.source, gif.keep, gif.keptDelays, 540, 960);
-  assert.equal((await sharp(webp, { animated: true }).metadata()).pages, 4);
-});
-
-test("frame interval is the GIF delay clamped to 700–1000 ms", () => {
-  assert.equal(frameIntervalMs(500), 700);
-  assert.equal(frameIntervalMs(850), 850);
-  assert.equal(frameIntervalMs(1000), 1000);
-  assert.equal(frameIntervalMs(2500), 1000);
+  assert.equal(events(sent, "success").length, 0);
+  assert.equal(sock.logoutCalls, 1);
 });

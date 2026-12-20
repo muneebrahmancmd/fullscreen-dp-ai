@@ -8,7 +8,7 @@ import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
-import { processGifDp, isGifBuffer, GifDpError, extractFrameJpegs, buildAnimatedWebp, frameIntervalMs, FRAME_JPEG_LADDER, WEBP_LADDER, GIF_MAX_BYTES, type GifDpResult } from "./gif-dp.js";
+import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, FRAME_CYCLE_SIZE, FRAME_CYCLE_INTERVAL_MS, RATE_LIMIT_BACKOFF_MS, GIF_UPLOAD_TIMEOUT_MS, GIF_LADDER_BUDGET_MS, GIF_MAX_BYTES, type GifDpResult } from "./gif-dp.js";
 
 /**
  * WhatsApp linking over the WhatsApp Multi-Device WebSocket protocol (Baileys). No browser.
@@ -164,6 +164,10 @@ export interface LinkAttemptOptions {
   image: Buffer;
   /** GIF mode only: the processed animated GIF. When set, the GIF branch uploads it instead of `image`. */
   gif?: GifDpResult;
+  /** Test hooks for the GIF ladder limits (defaults: 15 s per upload, 90 s ladder, 10 s rate-limit backoff). */
+  gifUploadTimeoutMs?: number;
+  gifLadderBudgetMs?: number;
+  rateLimitBackoffMs?: number;
   /** Injectable check of what WhatsApp stored (tests stub it). */
   verifyStoredPicture?: (sock: LinkSocket, jid: string) => Promise<StoredDpInfo>;
   /** Fresh per attempt: DATA_DIR/baileys_auth/session-<socketId>. */
@@ -238,7 +242,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   let settled = false;
   let shown = false; // QR or pairing code visible to the user
-  let activeSock: LinkSocket | null = null; let paired = false; /* companion exists on the phone once pairing is accepted */ let alreadyLoggedOut = false; let terminating = false; let unlinkPromise: Promise<boolean> | null = null; const unlinkTimeoutMs = o.unlinkTimeoutMs ?? UNLINK_TIMEOUT_MS;
+  let activeSock: LinkSocket | null = null; let paired = false; /* companion exists on the phone once pairing is accepted */ let alreadyLoggedOut = false; let terminating = false; let socketClosed = false; /* GIF ladder must stop once the socket is gone */ let unlinkPromise: Promise<boolean> | null = null; const unlinkTimeoutMs = o.unlinkTimeoutMs ?? UNLINK_TIMEOUT_MS;
   let resolveDone!: () => void;
   let rejectDone!: (e: unknown) => void;
   const done = new Promise<void>((res, rej) => {
@@ -349,6 +353,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       });
 
       sock.ev.on("connection.update", (u: ConnectionUpdate) => {
+        if (u.connection === "close") socketClosed = true;
         if (settled) return;
         const code = statusCodeOf(u.lastDisconnect?.error);
         const registered = sock.authState.creds.registered === true;
@@ -420,147 +425,172 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
 
   /** After open: set the profile picture from the processed image, unlink the device, report success. */
   /**
-   * GIF mode fallback ladder. Each route is tried in order until WhatsApp accepts one:
-   *   1. gif            animated GIF as-is (WhatsApp rejected this live: kept first, logged)
-   *   2. animated-webp  animated WebP, 9:16, GIF timing
-   *   3. frame-cycle    JPEG frames set one after another (~1 s apart), then back to frame 1
-   *   4. static-fallback single best frame as JPEG. Only if everything above was refused; reported as static.
-   * Every IQ is logged with method, format, size, bytes, timestamp and WhatsApp's response.
+   * GIF mode (live-tested route order, 2026-12-20):
+   *   gif 360×640, webp 540×960 / 360×640 and frame cycling 1080×1920 are all refused by WhatsApp
+   *   (not-acceptable), so they are skipped here and the ladder starts at the route that was
+   *   accepted live: frame cycling at 405×720.
+   *   1. frame cycling, 405×720, up to 4 frames sampled evenly from the GIF, ≥2 s apart, then stop.
+   *      - rate-overlimit after ≥1 accepted frame = stop, success (partial), reported as such.
+   *      - rate-overlimit with 0 accepted = back off once (10 s), then static fallback.
+   *   2. static fallback: one frame, 405×720 JPEG. Reported as static, never silent.
+   * Limits: 15 s per upload, 90 s for the whole ladder. Cancel or a closed socket stops everything at once.
+   * Every IQ is logged with method, size, bytes, timestamp, elapsed time and WhatsApp's response.
    */
-  const finishGifLink = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
-    log("gif dp: starting fallback ladder", { bytes: gif.gif.length, frames: gif.frames, width: gif.width, height: gif.height, durationMs: gif.durationMs });
-    const ROUTES = ["gif", "animated-webp", "frame-cycle", "static-fallback"] as const;
-    type GifMethod = (typeof ROUTES)[number];
-    const LABEL: Record<GifMethod, string> = {
-      gif: "animated GIF",
-      "animated-webp": "animated WebP",
-      "frame-cycle": "frame cycling (JPEG frames)",
-      "static-fallback": "static fallback (single frame)",
+  const runGifLadder = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
+    const uploadTimeoutMs = o.gifUploadTimeoutMs ?? GIF_UPLOAD_TIMEOUT_MS;
+    const ladderBudgetMs = o.gifLadderBudgetMs ?? GIF_LADDER_BUDGET_MS;
+    const backoffMs = o.rateLimitBackoffMs ?? RATE_LIMIT_BACKOFF_MS;
+    const ladderStart = Date.now();
+    const elapsed = () => Date.now() - ladderStart;
+    log("gif dp: starting ladder", { frames: gif.frames, sourceFrames: gif.sourceFrames, durationMs: gif.durationMs, bytes: gif.gif.length });
+    log("gif dp: routes skipped (refused by WhatsApp live, 2026-12-20)", { gif: "not-acceptable", "animated-webp": "not-acceptable", "frame-cycle-1080x1920": "not-acceptable" });
+
+    class StopLadder extends Error {
+      name = "GifLadderStopped";
+    }
+    /** Cancelled, or the socket is gone: no more uploads, no fallback. */
+    const stopped = () => settled || terminating || socketClosed;
+    const overBudget = () => elapsed() > ladderBudgetMs;
+    const progress = (percent: number, message: string) => {
+      emit("progress", { percent, message, elapsedMs: elapsed() });
+      emit("status", { message, elapsedMs: elapsed() });
+      log("gif progress", { percent, message });
     };
 
-    /** One profile-picture IQ with retries for transient errors. not-acceptable is final for these bytes. */
-    const uploadImage = async (image: Buffer, meta: { method: GifMethod; format: string; width: number; height: number; frames: number; step?: string }): Promise<boolean> => {
+    type Upload = "accepted" | "refused" | "rate-limited" | "timeout" | "error";
+    /** One profile-picture IQ. Refused and rate-limited are final for that attempt (never retried in a loop). */
+    const upload = async (image: Buffer, meta: { method: string; format: string; width: number; height: number; frame?: number; frames: number }): Promise<{ result: Upload; response: string | null }> => {
       if (!sock.query) throw new Error("socket cannot send the profile IQ");
       for (let i = 1; i <= 3; i++) {
+        if (stopped()) throw new StopLadder();
+        const t0 = Date.now();
         try {
-          await sock.query({
-            tag: "iq",
-            attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" },
-            content: [
-              { tag: "picture", attrs: { type: "image" }, content: image },
-              { tag: "picture", attrs: { type: "preview" }, content: gif.preview },
-            ],
-          });
-          log("DP attempt accepted", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, result: "accepted" });
-          return true;
+          await withTimeout(
+            sock.query({
+              tag: "iq",
+              attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" },
+              content: [
+                { tag: "picture", attrs: { type: "image" }, content: image },
+                { tag: "picture", attrs: { type: "preview" }, content: gif.preview },
+              ],
+            }),
+            uploadTimeoutMs,
+            "profile upload",
+          );
+          log("DP attempt accepted", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result: "accepted" });
+          return { result: "accepted", response: null };
         } catch (err) {
           const msg = String(err instanceof Error ? err.message : err).slice(0, 160);
-          const notAcceptable = /not-acceptable/.test(msg);
-          log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, result: notAcceptable ? "not-acceptable" : "error", whatsappResponse: msg });
-          if (notAcceptable) return false;
+          const result: Upload = /not-acceptable/.test(msg) ? "refused" : /rate-overlimit|overlimit/i.test(msg) ? "rate-limited" : /timed out/.test(msg) ? "timeout" : "error";
+          log("DP attempt rejected", { ts: new Date().toISOString(), ...meta, bytes: image.length, attempt: i, elapsedMs: Date.now() - t0, result, whatsappResponse: msg });
+          if (result === "refused" || result === "rate-limited" || result === "timeout") return { result, response: msg };
+          if (/Connection Closed|closed/i.test(msg)) throw new StopLadder();
           if (i < 3) await sleep(1200 * i);
         }
       }
-      return false;
+      return { result: "error", response: null };
     };
 
-    const status = (method: GifMethod, n: number) =>
-      emit("status", { message: `Trying ${LABEL[method]} (method ${n} of ${ROUTES.length})…`, elapsedMs: 0 });
+    let winner: "frame-cycle" | "static-fallback" | null = null;
+    let framesAccepted = 0;
+    let framesTotal = 0;
+    let rateLimitedAtZero = false;
+    let stopReason: string | null = null;
 
-    let winner: GifMethod | null = null;
-    let frameCount = gif.frames;
-
-    // 1. animated GIF
-    status("gif", 1);
-    if (await uploadImage(gif.gif, { method: "gif", format: "gif", width: gif.width, height: gif.height, frames: gif.frames })) winner = "gif";
-
-    // 2. animated WebP
-    if (!winner) {
-      status("animated-webp", 2);
-      for (const size of WEBP_LADDER) {
-        try {
-          const webp = await buildAnimatedWebp(gif.source, gif.keep, gif.keptDelays, size.width, size.height);
-          if (webp.length > GIF_MAX_BYTES) {
-            log("DP attempt skipped", { ts: new Date().toISOString(), method: "animated-webp", width: size.width, height: size.height, bytes: webp.length, result: "skipped-too-large" });
-            continue;
-          }
-          if (await uploadImage(webp, { method: "animated-webp", format: "webp", width: size.width, height: size.height, frames: gif.keep })) {
-            winner = "animated-webp";
-            break;
-          }
-        } catch (err) {
-          log("DP route error", { method: "animated-webp", width: size.width, err: String(err).slice(0, 160) });
+    try {
+      // 1. frame cycling at 405×720 (4 frames max, evenly sampled)
+      const indices = sampledIndices(gif.keep, 4);
+      framesTotal = indices.length;
+      progress(65, `Trying frame cycling: ${framesTotal} frames at ${FRAME_CYCLE_SIZE.width}×${FRAME_CYCLE_SIZE.height}…`);
+      const frames = await extractSampledFrames(gif.source, indices, FRAME_CYCLE_SIZE.width, FRAME_CYCLE_SIZE.height);
+      for (let i = 0; i < frames.length; i++) {
+        if (i > 0) {
+          await sleep(FRAME_CYCLE_INTERVAL_MS);
+          if (stopped()) throw new StopLadder();
         }
-      }
-    }
-
-    // 3. frame cycling: successive JPEG frames, one pass, then back to frame 1
-    if (!winner) {
-      status("frame-cycle", 3);
-      for (const size of FRAME_JPEG_LADDER) {
-        try {
-          const frames = await extractFrameJpegs(gif.source, gif.keep, size.width, size.height);
-          const meta = (i: number) => ({ method: "frame-cycle" as const, format: "jpeg", width: size.width, height: size.height, frames: frames.length, frame: i + 1 });
-          if (!(await uploadImage(frames[0]!, meta(0)))) continue; // this size refused on the first frame: try the next size
-          let ok = true;
-          for (let i = 1; i < frames.length && ok; i++) {
-            await sleep(frameIntervalMs(gif.keptDelays[i - 1] ?? 1000));
-            ok = await uploadImage(frames[i]!, meta(i));
-          }
-          if (ok) {
-            await sleep(frameIntervalMs(gif.keptDelays[frames.length - 1] ?? 1000));
-            ok = await uploadImage(frames[0]!, meta(0));
-          }
-          if (ok) {
-            frameCount = frames.length;
-            winner = "frame-cycle";
-            log("frame-cycle complete", { frames: frames.length, width: size.width, height: size.height, intervalsMs: gif.keptDelays.map(frameIntervalMs) });
-          } else {
-            log("frame-cycle interrupted; falling through to static fallback", { width: size.width, height: size.height });
-          }
+        if (overBudget()) { stopReason = "ladder time budget reached"; break; }
+        progress(65 + 5 * (i + 1), `Frame cycling: setting frame ${i + 1} of ${frames.length}…`);
+        const r = await upload(frames[i]!, { method: "frame-cycle", format: "jpeg", width: FRAME_CYCLE_SIZE.width, height: FRAME_CYCLE_SIZE.height, frame: i + 1, frames: frames.length });
+        if (r.result === "accepted") { framesAccepted++; continue; }
+        if (r.result === "rate-limited") {
+          if (framesAccepted === 0) rateLimitedAtZero = true;
+          stopReason = `WhatsApp rate limit at frame ${i + 1}`;
           break;
-        } catch (err) {
-          log("DP route error", { method: "frame-cycle", width: size.width, err: String(err).slice(0, 160) });
         }
+        stopReason = `frame ${i + 1} ${r.result}`;
+        break;
+      }
+      if (framesAccepted > 0) {
+        winner = "frame-cycle";
+        log("frame-cycle stopped", { framesAccepted, framesTotal, reason: stopReason ?? "all frames accepted" });
+      }
+    } catch (err) {
+      if (err instanceof StopLadder) throw err;
+      log("DP route error", { method: "frame-cycle", err: String(err).slice(0, 160) });
+    }
+
+    // Rate limit with nothing accepted: back off once before the static frame.
+    if (!winner && rateLimitedAtZero) {
+      progress(80, `WhatsApp rate limit: waiting ${Math.round(backoffMs / 1000)} s before one more try…`);
+      await sleep(backoffMs);
+      if (stopped()) throw new StopLadder();
+    }
+
+    // 2. static fallback: one frame, 405×720 JPEG
+    if (!winner) {
+      if (stopped()) throw new StopLadder();
+      progress(88, "Trying static fallback: one frame…");
+      try {
+        const [frame0] = await extractSampledFrames(gif.source, [0], FRAME_CYCLE_SIZE.width, FRAME_CYCLE_SIZE.height);
+        const r = await upload(frame0!, { method: "static-fallback", format: "jpeg", width: FRAME_CYCLE_SIZE.width, height: FRAME_CYCLE_SIZE.height, frames: 1 });
+        if (r.result === "accepted") {
+          winner = "static-fallback";
+          framesAccepted = 1;
+          framesTotal = 1;
+        }
+      } catch (err) {
+        if (err instanceof StopLadder) throw err;
+        log("DP route error", { method: "static-fallback", err: String(err).slice(0, 160) });
       }
     }
 
-    // 4. static fallback: one best frame as HD JPEG (reported as static to the user)
     if (!winner) {
-      status("static-fallback", 4);
-      for (const size of FRAME_JPEG_LADDER) {
-        try {
-          const [frame0] = await extractFrameJpegs(gif.source, 1, size.width, size.height);
-          if (await uploadImage(frame0!, { method: "static-fallback", format: "jpeg", width: size.width, height: size.height, frames: 1 })) {
-            winner = "static-fallback";
-            frameCount = 1;
-            break;
-          }
-        } catch (err) {
-          log("DP route error", { method: "static-fallback", width: size.width, err: String(err).slice(0, 160) });
-        }
-      }
-    }
-
-    if (!winner) {
-      log("DP failed: every GIF route was refused", { tried: ROUTES.join(",") });
+      log("DP failed: every route was refused, rate-limited or timed out", { elapsedMs: elapsed() });
       await unlink(sock, "gif_failed");
-      throw new WaFlowError("profile_failed", "WhatsApp did not accept any GIF-based picture (animated GIF, animated WebP, frame cycling or static frame)");
+      throw new WaFlowError("profile_failed", "WhatsApp did not accept any GIF-based picture (frame cycling or static frame)");
     }
 
+    // Finalize: picture is set. Show the result first, then unlink.
     emit("step", { index: 4, status: "done" });
-    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: winner });
+    progress(90, "Finalizing: checking the picture and unlinking this device…");
+    log("DP set", { at: new Date().toISOString(), dpType: "gif", method: winner, framesAccepted, framesTotal, partial: framesAccepted < framesTotal });
 
-    // Give WhatsApp a moment to publish the new picture, then see what it actually stored.
     await sleep(3000);
-    const stored = await (o.verifyStoredPicture ?? verifyStoredPicture)(sock, jid);
+    const stored = await (o.verifyStoredPicture ?? verifyStoredPicture)(sock, jid).catch(() => ({ animated: null, format: "unknown" as const, frames: 0 }));
     log("gif dp: stored picture check", { method: winner, animated: stored.animated, format: stored.format, frames: stored.frames });
 
+    const partial = winner === "frame-cycle" && framesAccepted < framesTotal;
+    const label = winner === "frame-cycle" ? `frame cycling (${framesAccepted} of ${framesTotal} frames)` : "static fallback (one frame)";
+    emit("step", { index: 5, status: "done" });
+    progress(100, `Done: profile picture set by ${label}.`);
+    emit("success", {
+      dpType: "gif",
+      method: winner,
+      methodLabel: label,
+      partial,
+      framesAccepted,
+      framesTotal,
+      frames: framesAccepted,
+      static: winner === "static-fallback",
+      animated: stored.animated,
+      storedFormat: stored.format,
+    });
+    log("success: DP set; unlinking next", { method: winner, framesAccepted, framesTotal, partial });
+
     const how =
-      winner === "gif" ? "as an animated GIF" :
-      winner === "animated-webp" ? "as an animated WebP" :
-      winner === "frame-cycle" ? `by cycling ${frameCount} frames (one pass, about ${Math.round(gif.durationMs / 1000)} s, then frame 1)` :
-      "as a STATIC fallback: one frame only. Animation was not accepted by WhatsApp.";
+      winner === "frame-cycle"
+        ? `by frame cycling: ${framesAccepted} of ${framesTotal} frames${partial ? " (WhatsApp rate limit stopped the rest)" : ""}`
+        : "as a STATIC fallback: one frame only";
     try {
       await withTimeout(sock.sendMessage(jid, {
         text: `✅ *Fullscreen DP AI*\n\nYour WhatsApp profile picture was set ${how}.\n\nThis device will now be unlinked automatically from WhatsApp. No manual removal needed.`,
@@ -570,9 +600,19 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     }
     await unlink(sock, `dp_set_success_gif_${winner}`);
     if (terminating) return;
-    emit("step", { index: 5, status: "done" });
-    emit("success", { dpType: "gif", method: winner, methodLabel: LABEL[winner], animated: stored.animated, storedFormat: stored.format, frames: frameCount, static: winner === "static-fallback" });
-    log("success: DP set and auto-unlink finished (gif)", { method: winner });
+  };
+
+  /** GIF branch entry: a cancel or closed socket ends the ladder with a clean error (no fallback, no raw text). */
+  const finishGifLink = async (sock: LinkSocket, jid: string, gif: GifDpResult): Promise<void> => {
+    try {
+      await runGifLadder(sock, jid, gif);
+    } catch (err) {
+      if (err instanceof Error && err.name === "GifLadderStopped") {
+        log("gif ladder stopped: cancelled or socket closed; no further uploads and no fallback");
+        throw new WaFlowError("disconnected", "connection closed before the GIF picture was confirmed");
+      }
+      throw err;
+    }
   };
 
   const finishLink = async (sock: LinkSocket): Promise<void> => { paired = true; clearTimers(); log("DP flow finishing: approval/start timers cleared so a timeout cannot interrupt auto-unlink");

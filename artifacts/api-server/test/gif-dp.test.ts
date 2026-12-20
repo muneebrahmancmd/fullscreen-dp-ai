@@ -1,8 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import {
@@ -13,7 +11,7 @@ import {
   planFrames,
   processGifDp,
 } from "../src/lib/gif-dp.js";
-import { friendlyError, startLinkAttempt, type LinkSocket } from "../src/lib/whatsapp.js";
+import { friendlyError } from "../src/lib/whatsapp.js";
 
 const FIX = path.join(process.cwd(), "test", "fixtures");
 const fx = (name: string) => path.join(FIX, name);
@@ -117,166 +115,3 @@ test("friendlyError passes GIF validation messages through with a Try-again hint
 });
 
 // ── GIF upload branch of the link flow (fake Baileys socket) ───────────────
-
-class GifSock extends EventEmitter implements LinkSocket {
-  ev = { on: (e: string, fn: (...a: any[]) => void) => this.on(e, fn) };
-  user = { id: "923001234567:12@s.whatsapp.net" };
-  authState = { creds: { registered: false } };
-  queries: any[] = [];
-  /** remove-companion-device acks (auto-unlink), kept apart from profile uploads */
-  acks: any[] = [];
-  queryError: Error | null = null;
-  logoutCalls = 0;
-  picCalls = 0;
-  async requestPairingCode() {
-    return "ABCD1234";
-  }
-  async updateProfilePicture() {
-    this.picCalls++;
-  }
-  async sendMessage() {
-    return {};
-  }
-  async query(node: Record<string, unknown>) {
-    if ((node as any).attrs?.xmlns === "md") {
-      this.acks.push(node);
-      return {};
-    }
-    this.queries.push(node);
-    if (this.queryError) throw this.queryError;
-    return {};
-  }
-  async logout() {
-    this.logoutCalls++;
-    this.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 401 } } } });
-  }
-  end() {}
-}
-
-function gifHarness() {
-  const sent: { event: string; payload: any }[] = [];
-  const io = {
-    to() {
-      return {
-        emit(event: string, payload?: unknown) {
-          sent.push({ event, payload });
-        },
-      };
-    },
-  };
-  const socks: GifSock[] = [];
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gif-auth-"));
-  return {
-    sent,
-    socks,
-    dir,
-    io,
-    opts(gif: Awaited<ReturnType<typeof processGifDp>>, extra: Record<string, unknown> = {}) {
-      return {
-        socketId: "sock-GIF",
-        mode: "qr" as const,
-        image: Buffer.alloc(0),
-        gif,
-        authDir: dir,
-        io,
-        makeSocket: () => {
-          const s = new GifSock();
-          socks.push(s);
-          return s as unknown as LinkSocket;
-        },
-        loadAuth: async () => ({ state: {}, saveCreds: async () => {} }),
-        startBudgetMs: 5000,
-        approvalBudgetMs: 5000,
-        tickMs: 60_000,
-        sleep: async () => {},
-        ...extra,
-      } as any;
-    },
-    events: (name: string) => sent.filter((e) => e.event === name).map((e) => e.payload),
-  };
-}
-
-test("GIF flow: uploads the animated GIF via the profile IQ (picture + preview), verifies, unlinks, reports animated", async () => {
-  const gif = await processGifDp(fx("anim-6s.gif"));
-  const h = gifHarness();
-  const a = startLinkAttempt(
-    h.opts(gif, {
-      verifyStoredPicture: async () => ({ animated: true, format: "gif", frames: 4 }),
-    }),
-  );
-  await new Promise((r) => setTimeout(r, 5));
-  const s = h.socks[0]!;
-  s.authState.creds.registered = true;
-  s.emit("connection.update", { connection: "open" });
-  await a.done;
-
-  assert.equal(s.queries.length, 1);
-  const q = s.queries[0];
-  assert.equal(q.attrs.xmlns, "w:profile:picture");
-  assert.equal(q.attrs.type, "set");
-  const [pic, prev] = q.content;
-  assert.equal(pic.attrs.type, "image");
-  assert.ok(Buffer.compare(pic.content, gif.gif) === 0, "the animated GIF bytes are sent unchanged");
-  assert.equal(prev.attrs.type, "preview");
-  assert.ok(Buffer.compare(prev.content, gif.preview) === 0);
-  assert.equal(s.picCalls, 0, "GIF mode does not use the static updateProfilePicture path");
-  assert.equal(s.acks.length, 1, "WhatsApp acknowledged remove-companion-device before logout");
-  assert.equal(s.logoutCalls, 1, "device unlinked after success");
-
-  const ok = h.events("success");
-  assert.equal(ok.length, 1);
-  assert.deepEqual(ok[0], { dpType: "gif", method: "gif", methodLabel: "animated GIF", animated: true, storedFormat: "gif", frames: 4, static: false });
-});
-
-test("GIF flow: if WhatsApp stores only a still frame, success says so (animated: false)", async () => {
-  const gif = await processGifDp(fx("anim-2s.gif"));
-  const h = gifHarness();
-  const a = startLinkAttempt(
-    h.opts(gif, { verifyStoredPicture: async () => ({ animated: false, format: "jpeg", frames: 1 }) }),
-  );
-  await new Promise((r) => setTimeout(r, 5));
-  h.socks[0]!.authState.creds.registered = true;
-  h.socks[0]!.emit("connection.update", { connection: "open" });
-  await a.done;
-  assert.equal(h.events("success")[0].animated, false);
-  assert.equal(h.events("success")[0].storedFormat, "jpeg");
-});
-
-test("GIF flow: WhatsApp refusing every route fails clearly (ladder walked, no raw code) and still unlinks", async () => {
-  const gif = await processGifDp(fx("anim-6s.gif"));
-  const h = gifHarness();
-  const a = startLinkAttempt(h.opts(gif));
-  await new Promise((r) => setTimeout(r, 5));
-  const s = h.socks[0]!;
-  s.authState.creds.registered = true;
-  s.queryError = new Error("not-acceptable");
-  s.emit("connection.update", { connection: "open" });
-  await assert.rejects(a.done, (e: unknown) => (e as { kind?: string }).kind === "profile_failed" && /did not accept any GIF-based picture/.test((e as Error).message));
-  // gif(1) + webp 540/360 (2) + frame cycle 1080/405 first frame (2) + static 1080/405 (2): each refused once, never retried
-  assert.equal(s.queries.length, 7, "each route tried once; not-acceptable is not retried with the same bytes");
-  assert.equal(s.logoutCalls, 1, "device unlinked on failure");
-});
-
-test("GIF flow: transient upload failure is retried", async () => {
-  const gif = await processGifDp(fx("anim-2s.gif"));
-  const h = gifHarness();
-  const a = startLinkAttempt(h.opts(gif, { verifyStoredPicture: async () => ({ animated: null, format: "unknown", frames: 0 }) }));
-  await new Promise((r) => setTimeout(r, 5));
-  const s = h.socks[0]!;
-  s.authState.creds.registered = true;
-  let calls = 0;
-  s.query = async (node: Record<string, unknown>) => {
-    if ((node as any).attrs?.xmlns === "md") {
-      s.acks.push(node);
-      return {};
-    }
-    calls++;
-    if (calls < 2) throw new Error("timed out");
-    s.queries.push(node);
-    return {};
-  };
-  s.emit("connection.update", { connection: "open" });
-  await a.done;
-  assert.equal(calls, 2);
-  assert.equal(h.events("success")[0].animated, null);
-});

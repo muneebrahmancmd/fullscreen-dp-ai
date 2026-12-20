@@ -833,12 +833,18 @@
       if (message) document.getElementById('pairCountdown').textContent = message;
     });
 
+    // GIF ladder progress: every attempt moves the bar and says what is being tried.
+    socket.on('progress', ({ percent, message }) => {
+      if (typeof percent === 'number') animatePct(percent);
+      if (message) document.getElementById('pairCountdown').textContent = message;
+    });
+
     function showGifNote(p) {
       const el = document.getElementById('gifNote');
       if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
       if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
       else if (p.method === 'animated-webp') el.textContent = 'Method: animated WebP (accepted by WhatsApp). Open your profile to see whether it animates.';
-      else if (p.method === 'frame-cycle') el.textContent = 'Method: frame cycling. Your ' + p.frames + ' GIF frames were set one after another, then back to frame 1. Viewers see the change only when they reload your picture.';
+      else if (p.method === 'frame-cycle') el.textContent = (p.partial ? 'Method: frame cycling, partial. WhatsApp rate-limited the uploads after ' + p.framesAccepted + ' of ' + p.framesTotal + ' frames, so your picture shows the last frame that was set. ' : 'Method: frame cycling. ' + p.framesAccepted + ' GIF frames were set about 2 seconds apart, and the picture rests on the last one. ') + 'Viewers see the change only when they reload your picture.';
       else if (p.method === 'static-fallback') el.textContent = 'Method: STATIC fallback. WhatsApp refused every animated format, so your profile shows one frame only.';
       else el.textContent = 'GIF set.';
       el.style.display = 'block';

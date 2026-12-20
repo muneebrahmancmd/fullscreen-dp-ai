@@ -85,6 +85,42 @@ export async function buildAnimatedWebp(source: Buffer, keep: number, delays: nu
     .toBuffer();
 }
 
+/** Frame cycling (live-tested): at most 4 DP changes, at least 2 s apart, 405×720 is the size WhatsApp accepted. */
+export const FRAME_CYCLE_MAX_FRAMES = 4;
+export const FRAME_CYCLE_INTERVAL_MS = 2000;
+export const FRAME_CYCLE_SIZE: { width: number; height: number } = { width: 405, height: 720 };
+/** Wait once after a rate-overlimit with nothing accepted, then try the static frame. */
+export const RATE_LIMIT_BACKOFF_MS = 10_000;
+/** Hard limits so the GIF flow can never hang. */
+export const GIF_UPLOAD_TIMEOUT_MS = 15_000;
+export const GIF_LADDER_BUDGET_MS = 90_000;
+
+/** Evenly spread page indices across the kept frames (max `max`, first and last included). Pure. */
+export function sampledIndices(keep: number, max: number = FRAME_CYCLE_MAX_FRAMES): number[] {
+  if (keep <= 0) return [];
+  if (keep <= max) return Array.from({ length: keep }, (_, i) => i);
+  const out: number[] = [];
+  for (let i = 0; i < max; i++) {
+    const idx = Math.round((i * (keep - 1)) / (max - 1));
+    if (out[out.length - 1] !== idx) out.push(idx);
+  }
+  return out;
+}
+
+/** Letterboxed 9:16 JPEGs for the given GIF page indices, in the order given. */
+export async function extractSampledFrames(source: Buffer, indices: number[], width: number, height: number): Promise<Buffer[]> {
+  const out: Buffer[] = [];
+  for (const page of indices) {
+    out.push(
+      await sharp(source, { page })
+        .resize(width, height, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 1 } })
+        .jpeg({ quality: 95, chromaSubsampling: "4:2:0" })
+        .toBuffer(),
+    );
+  }
+  return out;
+}
+
 /** Frame-cycling interval for one frame: its GIF delay clamped to 700–1000 ms. */
 export function frameIntervalMs(delayMs: number): number {
   return Math.min(FRAME_INTERVAL_MAX_MS, Math.max(FRAME_INTERVAL_MIN_MS, delayMs));
