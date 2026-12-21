@@ -48,19 +48,28 @@ export const START_ERRORS = {
   }),
 };
 
-// Remembers recently accepted attempt ids so an automatic client retry after a
-// dropped response does not start a second flow. Entries expire after 10 minutes.
+// Idempotency for POST /api/start. Only ACCEPTED attempts are remembered, so a rejected first try
+// (missing socket, bad phone, too large) can be retried for real. A retry of an accepted attempt
+// returns the same answer without starting a second WhatsApp flow. Entries expire after 10 minutes.
 const ATTEMPT_TTL_MS = 10 * 60 * 1000;
-const recentAttempts = new Map<string, number>();
+const acceptedAttempts = new Map<string, number>();
 
-export function isDuplicateAttempt(attemptId: string | undefined, now = Date.now()): boolean {
-  if (!attemptId) return false;
-  for (const [id, at] of recentAttempts) {
-    if (now - at > ATTEMPT_TTL_MS) recentAttempts.delete(id);
+function pruneAccepted(now: number): void {
+  for (const [id, at] of acceptedAttempts) {
+    if (now - at > ATTEMPT_TTL_MS) acceptedAttempts.delete(id);
   }
-  if (recentAttempts.has(attemptId)) return true;
-  recentAttempts.set(attemptId, now);
-  return false;
+}
+
+export function isAcceptedAttempt(attemptId: string | undefined, now = Date.now()): boolean {
+  if (!attemptId) return false;
+  pruneAccepted(now);
+  return acceptedAttempts.has(attemptId);
+}
+
+export function markAcceptedAttempt(attemptId: string | undefined, now = Date.now()): void {
+  if (!attemptId) return;
+  pruneAccepted(now);
+  acceptedAttempts.set(attemptId, now);
 }
 
 // Map a multer error to a start error. Returns null for non-size errors.

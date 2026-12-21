@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  MAX_UPLOAD_BYTES, START_ERRORS, formatMb, isDuplicateAttempt, multerErrorToStart,
+  MAX_UPLOAD_BYTES, START_ERRORS, formatMb, isAcceptedAttempt, markAcceptedAttempt, multerErrorToStart,
 } from "../src/lib/start-errors.js";
 
 test("session expiry has the exact user-facing message and a code", () => {
@@ -24,17 +24,28 @@ test("multer LIMIT_FILE_SIZE maps to payload-too-large, other errors do not", ()
   assert.equal(multerErrorToStart(new Error("boom")), null);
 });
 
-test("duplicate attempt ids are accepted once, then flagged as duplicates", () => {
+test("idempotency: an accepted attempt is remembered; a retry of it is recognised, nothing else is", () => {
   const id = "attempt-test-" + Math.random();
-  assert.equal(isDuplicateAttempt(id, 1000), false);
-  assert.equal(isDuplicateAttempt(id, 2000), true);
-  assert.equal(isDuplicateAttempt(undefined, 2000), false);
+  assert.equal(isAcceptedAttempt(id, 1000), false, "unknown id is not a duplicate");
+  markAcceptedAttempt(id, 1000);
+  assert.equal(isAcceptedAttempt(id, 2000), true, "retry of an accepted attempt is a duplicate");
+  assert.equal(isAcceptedAttempt(undefined, 2000), false);
+  markAcceptedAttempt(undefined, 2000); // no-op, no throw
 });
 
-test("duplicate ids expire after 10 minutes", () => {
+test("idempotency: a rejected attempt is NOT remembered, so its retry really starts", () => {
+  // The old code recorded the id before validation, so a retry after "socket not ready" looked like a duplicate.
+  const id = "attempt-rejected-" + Math.random();
+  assert.equal(isAcceptedAttempt(id, 1000), false);
+  // (the route only calls markAcceptedAttempt after validation succeeds)
+  assert.equal(isAcceptedAttempt(id, 2000), false, "still not accepted after a rejection");
+});
+
+test("idempotency ids expire after 10 minutes", () => {
   const id = "attempt-ttl-" + Math.random();
-  assert.equal(isDuplicateAttempt(id, 0), false);
-  assert.equal(isDuplicateAttempt(id, 10 * 60 * 1000 + 1), false);
+  markAcceptedAttempt(id, 0);
+  assert.equal(isAcceptedAttempt(id, 10 * 60 * 1000), true);
+  assert.equal(isAcceptedAttempt(id, 10 * 60 * 1000 + 1), false);
 });
 
 test("formatMb rounds to one decimal", () => {

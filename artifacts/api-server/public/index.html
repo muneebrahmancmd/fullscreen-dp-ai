@@ -613,6 +613,7 @@
   </div>
 
   <script src="/vendor/socket.io.min.js"></script>
+  <script src="/upload-prep.js"></script>
   <script>
     const STEP_PERCENTAGES = [12, 30, 48, 65, 85, 100];
 
@@ -705,11 +706,11 @@
     document.getElementById('fileInput').addEventListener('change', function() {
       const file = this.files[0];
       if (!file) return;
-      if (file.size > MAX_UPLOAD_BYTES) {
+      if (file.size > SOURCE_LIMIT_BYTES) {
         uploadedFile = null;
         this.value = '';
-        showFormError('File too large: ' + (file.size / 1048576).toFixed(1) + ' MB. The limit is ' + (MAX_UPLOAD_BYTES / 1048576) + ' MB. Choose a smaller picture.');
-        startLog('size-check REJECTED bytes=' + file.size + ' limit=' + MAX_UPLOAD_BYTES);
+        showFormError('This file is too large to read (' + (file.size / 1048576).toFixed(1) + ' MB). Choose a smaller picture.');
+        startLog('size-check REJECTED bytes=' + file.size + ' source-limit=' + SOURCE_LIMIT_BYTES);
         return;
       }
       uploadedFile = file;
@@ -752,7 +753,7 @@
     }
 
     // Start button. Every failure shows the real cause: HTTP status, server code, or the network error.
-    const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+    const SOURCE_LIMIT_BYTES = 40 * 1024 * 1024; // raw photo; the prepared payload is capped by upload-prep.js (2 MB)
     const startLines = [];
     function startLog(line) {
       const t = new Date().toISOString().slice(11, 19);
@@ -790,7 +791,7 @@
       }
       if (!uploadedFile) { showFormError('Please select an image first.'); return; }
       startLog('start pressed type=picture mode=' + connectMode + ' bytes=' + uploadedFile.size);
-      if (uploadedFile.size > MAX_UPLOAD_BYTES) { showFormError('File too large: ' + (uploadedFile.size / 1048576).toFixed(1) + ' MB. The limit is 10 MB.'); return; }
+      if (uploadedFile.size > SOURCE_LIMIT_BYTES) { showFormError('This file is too large to read. Choose a smaller picture.'); return; }
 
       if (!socketId) {
         startLog('waiting for socket (max 5 s)');
@@ -803,15 +804,31 @@
         startLog('socket connected after wait');
       }
 
+      // 1) Prepare: downscale to 1080 px max, keep the ratio, JPEG under 2 MB. Raw photos are never uploaded as-is.
+      const btn = document.getElementById('startBtn');
+      const btnText = btn.textContent;
+      btn.disabled = true;
+      let prepared;
+      try {
+        prepared = await UploadPrep.prepareImage(uploadedFile, { onProgress: (p) => { btn.textContent = 'Preparing picture… ' + p + '%'; } });
+      } catch (err) {
+        btn.disabled = false; btn.textContent = btnText;
+        startLog('prepare FAILED code=' + (err && err.code ? err.code : 'error') + ' ' + (err && err.message ? err.message : ''));
+        showFormError((err && err.message) || 'The picture could not be prepared. Choose another file.');
+        return;
+      }
+      btn.textContent = btnText;
+      startLog('prepared picture: source ' + prepared.sourceWidth + 'x' + prepared.sourceHeight + ' (ratio ' + prepared.sourceRatio.toFixed(4) + ') → ' + prepared.width + 'x' + prepared.height + ' (ratio ' + prepared.outputRatio.toFixed(4) + '), ' + Math.round(prepared.bytes / 1024) + ' KB, JPEG q' + prepared.quality + (prepared.scaled ? ', downscaled' : ', no resize'));
+
       flowActive = true;
       showScreen('screenProcessing');
       resetSteps();
 
-      // One attempt id per press. A retry reuses it, so the server never starts two flows for one press.
+      // 2) Send. One attempt id per press; every retry reuses it, so the server starts at most one flow per press.
       const attemptId = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
       const build = () => {
         const fd = new FormData();
-        fd.append('image', uploadedFile);
+        fd.append('image', prepared.blob, 'picture.jpg');
         fd.append('mode', connectMode);
         fd.append('dpType', 'picture');
         fd.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
@@ -820,38 +837,59 @@
         return fd;
       };
 
-      let res = null, lastNetErr = null;
-      for (let attempt = 1; attempt <= 2 && !res; attempt++) {
+      let accepted = null, verdict = null;
+      for (let attempt = 1; attempt <= UploadPrep.START_TRIES; attempt++) {
+        let failure;
         try {
-          startLog('POST /api/start attempt=' + attempt);
-          res = await fetch('/api/start', { method: 'POST', body: build(), cache: 'no-store' });
-          startLog('HTTP ' + res.status + ' from /api/start attempt=' + attempt);
+          startLog('POST /api/start try ' + attempt + ' of ' + UploadPrep.START_TRIES + ' (' + Math.round(prepared.bytes / 1024) + ' KB)');
+          const res = await fetch('/api/start', { method: 'POST', body: build(), cache: 'no-store' });
+          startLog('HTTP ' + res.status + ' from /api/start try ' + attempt);
+          if (res.ok) {
+            accepted = await res.json().catch(() => ({}));
+            startLog('accepted by server' + (accepted.duplicate ? ' (retry of an already accepted attempt, not restarted)' : ''));
+            break;
+          }
+          const d = await res.json().catch(() => ({}));
+          failure = { status: res.status, code: d.code, message: d.error, networkError: false, online: navigator.onLine };
         } catch (err) {
-          lastNetErr = err;
-          startLog('network error attempt=' + attempt + ': ' + (err && err.message ? err.message : String(err)));
-          if (attempt === 1) { startLog('retrying once in 1.5 s (same attempt id)'); await sleep(1500); }
+          const msg = err && err.message ? err.message : String(err);
+          failure = { networkError: true, message: msg, online: navigator.onLine };
+          startLog('network error try ' + attempt + ': ' + msg + ' (online=' + navigator.onLine + ')');
         }
+        verdict = UploadPrep.classifyStartFailure(failure);
+        startLog('verdict ' + verdict.kind + ' → ' + verdict.action);
+        if (verdict.action === 'stop' || attempt === UploadPrep.START_TRIES) break;
+        const wait = UploadPrep.retryDelayMs(attempt - 1);
+        startLog('retrying in ' + (wait / 1000) + ' s; checking /api/healthz first');
+        await sleep(wait);
+        const h = await pingHealthz();
+        startLog('healthz: ' + (h.ok ? 'ok' : 'NOT ok') + ' (' + h.detail + ')');
       }
+      btn.disabled = false;
+      if (accepted) return; // the flow runs now; socket events drive the screens
 
-      if (!res) {
-        flowActive = false;
-        showScreen('screenLanding');
-        showFormError('Could not reach /api/start after 2 tries (' + (lastNetErr && lastNetErr.message ? lastNetErr.message : 'network error') + '). The server did not answer, so nothing was started. Your picture is still selected: press Start again.');
-        return;
-      }
-      if (res.ok) {
-        const okBody = await res.json().catch(() => ({}));
-        startLog('accepted by server' + (okBody.duplicate ? ' (duplicate of earlier attempt, not restarted)' : ''));
-        return;
-      }
-      const d = await res.json().catch(() => ({}));
       flowActive = false;
       showScreen('screenLanding');
-      startLog('REJECTED HTTP ' + res.status + ' code=' + (d.code || 'none') + ' error=' + (d.error || 'none'));
-      if (res.status === 401 || d.code === 'session-expired') { sessionExpiredError(); return; }
-      if (res.status === 413 || d.code === 'payload-too-large') { showFormError(d.error || 'File too large.'); return; }
-      showFormError((d.error || 'The server refused the request.') + ' (HTTP ' + res.status + (d.code ? ', ' + d.code : '') + ')');
+      if (!verdict) return;
+      if (verdict.kind === 'session-expired') { sessionExpiredError(); return; }
+      const triedNote = verdict.action === 'retry' ? ' Tried ' + UploadPrep.START_TRIES + ' times.' : '';
+      const keptNote = verdict.kind === 'too-large' ? '' : ' Your picture and number are kept: press Start again.';
+      showFormError(verdict.message + triedNote + keptNote);
     });
+
+    // Health check between Start tries. Returns ok plus a short detail for the log.
+    async function pingHealthz() {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const r = await fetch('/api/healthz', { cache: 'no-store', signal: ctrl.signal });
+        return { ok: r.ok, detail: 'HTTP ' + r.status };
+      } catch (e) {
+        return { ok: false, detail: e && e.name === 'AbortError' ? 'timeout 4 s' : (e && e.message ? e.message : 'network error') };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     // Socket events — identical handling for QR and pairing code
     socket.on('step', ({ index, status }) => {

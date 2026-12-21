@@ -10,7 +10,7 @@ import { isDemoMode, DEMO_USER } from "../lib/demo.js";
 import { processWhatsApp, type PairMode } from "../lib/whatsapp.js";
 import { normalizePhone } from "../lib/phone.js";
 import { logger } from "../lib/logger.js";
-import { MAX_UPLOAD_BYTES, START_ERRORS, isDuplicateAttempt, multerErrorToStart } from "../lib/start-errors.js";
+import { MAX_UPLOAD_BYTES, START_ERRORS, isAcceptedAttempt, markAcceptedAttempt, multerErrorToStart } from "../lib/start-errors.js";
 
 const router = Router();
 
@@ -27,13 +27,30 @@ const storage = multer.diskStorage({
 
 const upload = multer({ storage, limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 } });
 
-// Wraps multer so an oversize upload gets a specific 413 JSON answer instead of
-// an unhandled error page the browser reports as a network failure.
-function uploadImage(req: Request, res: Response, next: NextFunction): void {
+// Allowance for multipart framing (boundaries, field names) on top of the picture limit.
+const MULTIPART_OVERHEAD_BYTES = 1024 * 1024;
+
+// Wraps multer so every upload failure is a JSON answer the page can read (never a dropped connection).
+// A declared body over the limit is refused before the body is read. Oversize, malformed and
+// client-aborted requests are logged with their size.
+export function uploadImage(req: Request, res: Response, next: NextFunction): void {
+  const contentLength = Number(req.headers["content-length"] || 0);
+  logger.info({ contentLength, limitBytes: MAX_UPLOAD_BYTES }, "start request received");
+  if (contentLength > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES) {
+    logger.warn({ contentLength, limitBytes: MAX_UPLOAD_BYTES }, "start rejected: declared size over limit (body not read)");
+    res.setHeader("Connection", "close");
+    res.status(413).json({ ...START_ERRORS.tooLarge(), bytes: contentLength });
+    return;
+  }
+  res.on("close", () => {
+    if (!res.writableFinished) {
+      logger.warn({ contentLength, bytesRead: req.socket?.bytesRead }, "start request aborted by client before a response was sent");
+    }
+  });
   upload.single("image")(req, res, (err: unknown) => {
     if (err) {
       const mapped = multerErrorToStart(err);
-      logger.warn({ code: mapped?.code ?? "upload-error", reason: String(err), limitBytes: MAX_UPLOAD_BYTES }, "start rejected: upload");
+      logger.warn({ code: mapped?.code ?? "upload-error", reason: String(err), contentLength, limitBytes: MAX_UPLOAD_BYTES }, "start rejected: upload");
       res.status(mapped ? 413 : 400).json(mapped ?? { code: "upload-error", error: "Upload failed. Try again." });
       return;
     }
@@ -214,10 +231,10 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
     return;
   }
 
-  // Duplicate attempt (client retried after a dropped response): accept without starting a second flow.
-  if (isDuplicateAttempt(attemptId)) {
+  // Retry of an attempt that was already accepted (response lost on the way back): same answer, no second flow.
+  if (isAcceptedAttempt(attemptId)) {
     if (file.path) fs.unlink(file.path, () => {});
-    logger.info({ attemptId }, "start duplicate attempt ignored");
+    logger.info({ attemptId }, "start duplicate attempt ignored (already accepted)");
     res.json({ success: true, mode: pairMode, duplicate: true });
     return;
   }
@@ -239,6 +256,7 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
     normalizedPhone = parsed.phone;
   }
 
+  markAcceptedAttempt(attemptId);
   logger.info({ bytes: file.size, mode: pairMode, attemptId }, "start accepted");
   res.json({ success: true, mode: pairMode });
 

@@ -1,0 +1,99 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+
+// The browser helper is a plain script; load it the same way the page does (module.exports in Node).
+const src = fs.readFileSync(fileURLToPath(new URL("../public/upload-prep.js", import.meta.url)), "utf8");
+const holder: { exports: any } = { exports: {} };
+new Function("module", "exports", src)(holder, holder.exports);
+const UP = holder.exports as any;
+
+test("size: a 9:20 poster (1080x2400) is not resized", () => {
+  assert.deepEqual(UP.targetDimensions(1080, 2400), { width: 1080, height: 2400, scaled: false });
+});
+
+test("size: a large 9:20 poster is downscaled to 1080 wide with the ratio kept", () => {
+  const d = UP.targetDimensions(3000, 6667, 1080); // ratio 0.45005
+  assert.equal(d.width, 1080);
+  assert.equal(d.scaled, true);
+  assert.ok(Math.abs(d.width / d.height - 3000 / 6667) < 0.001, `ratio drift ${d.width / d.height}`);
+});
+
+test("size: a very large phone photo (4000x9000) is downscaled to 1080x2430, ratio within rounding", () => {
+  const d = UP.targetDimensions(4000, 9000, 1080);
+  assert.deepEqual([d.width, d.height], [1080, 2430]);
+  assert.ok(Math.abs(d.width / d.height - 4000 / 9000) < 0.0005);
+});
+
+test("size: a picture already narrower than 1080 is never upscaled", () => {
+  assert.deepEqual(UP.targetDimensions(720, 1600), { width: 720, height: 1600, scaled: false });
+});
+
+test("size: a picture with no size is refused with a code", () => {
+  assert.throws(() => UP.targetDimensions(0, 100), (e: any) => e.code === "no-size");
+});
+
+test("compression: the first quality under the cap wins; later steps are not tried", async () => {
+  const bytes: Record<string, number> = { "0.85": 3_000_000, "0.75": 2_500_000, "0.65": 1_900_000, "0.55": 1_000_000 };
+  const seen: number[] = [];
+  const r = await UP.chooseEncoding(async (q: number) => { seen.push(q); return { bytes: bytes[String(q)] }; }, UP.PAYLOAD_CAP_BYTES, UP.QUALITY_STEPS);
+  assert.equal(r.ok, true);
+  assert.equal(r.quality, 0.65);
+  assert.deepEqual(seen, [0.85, 0.75, 0.65]);
+});
+
+test("compression: still over the cap at the lowest quality → not ok, every step recorded", async () => {
+  const r = await UP.chooseEncoding(async () => ({ bytes: 9_000_000 }), UP.PAYLOAD_CAP_BYTES, UP.QUALITY_STEPS);
+  assert.equal(r.ok, false);
+  assert.equal(r.tries.length, UP.QUALITY_STEPS.length);
+});
+
+test("compression: the payload cap is 2 MB and the quality ladder starts at 0.85", () => {
+  assert.equal(UP.PAYLOAD_CAP_BYTES, 2 * 1024 * 1024);
+  assert.equal(UP.QUALITY_STEPS[0], 0.85);
+});
+
+test("retry: 5 tries with backoff 1 s, 2 s, 4 s, 8 s (capped)", () => {
+  assert.equal(UP.START_TRIES, 5);
+  assert.deepEqual([0, 1, 2, 3, 9].map((i) => UP.retryDelayMs(i)), [1000, 2000, 4000, 8000, 8000]);
+});
+
+test("classify: session expiry stops and asks to log in again", () => {
+  const v = UP.classifyStartFailure({ status: 401, networkError: false });
+  assert.equal(v.action, "stop");
+  assert.equal(v.kind, "session-expired");
+  assert.equal(v.message, "Session expired — log in again");
+});
+
+test("classify: 413 / payload-too-large stops with a clear size message, no retry", () => {
+  const v = UP.classifyStartFailure({ status: 413, code: "payload-too-large", message: "File too large. The limit is 10 MB.", networkError: false });
+  assert.equal(v.action, "stop");
+  assert.equal(v.kind, "too-large");
+  assert.match(v.message, /too large/);
+});
+
+test("classify: offline and server-unreachable are distinct and both retry", () => {
+  const off = UP.classifyStartFailure({ networkError: true, online: false, message: "Failed to fetch" });
+  const down = UP.classifyStartFailure({ networkError: true, online: true, message: "Failed to fetch" });
+  assert.equal(off.kind, "offline");
+  assert.equal(off.action, "retry");
+  assert.equal(down.kind, "unreachable");
+  assert.equal(down.action, "retry");
+  assert.match(down.message, /Failed to fetch/, "the real network error is shown");
+});
+
+test("classify: 502/503/504 and 500 are server-down and retry", () => {
+  for (const status of [500, 502, 503, 504]) {
+    const v = UP.classifyStartFailure({ status, networkError: false, code: "server-error" });
+    assert.equal(v.kind, "server-down", String(status));
+    assert.equal(v.action, "retry");
+  }
+});
+
+test("classify: a validation refusal (400 bad-phone) stops at once with the server text and code", () => {
+  const v = UP.classifyStartFailure({ status: 400, code: "bad-phone", message: "Enter the full number", networkError: false });
+  assert.equal(v.action, "stop");
+  assert.equal(v.kind, "rejected");
+  assert.match(v.message, /Enter the full number \(HTTP 400, bad-phone\)/);
+});
