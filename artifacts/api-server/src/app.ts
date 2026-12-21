@@ -6,6 +6,9 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { createServer } from "http";
 import { randomBytes } from "crypto";
+import fs from "fs";
+import { getDataDir } from "./lib/db.js";
+import { START_ERRORS } from "./lib/start-errors.js";
 import { Server as SocketIOServer } from "socket.io";
 import { cancelWhatsAppFlow } from "./lib/whatsapp.js";
 import pinoHttp from "pino-http";
@@ -81,17 +84,43 @@ app.use(cors({ origin: APP_URL || "*", credentials: true }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Fail-closed-ish (from main): no static fallback secret — if SESSION_SECRET
-// is unset, use an ephemeral random secret (sessions reset on restart, but
-// no forgeable default credential ever ships).
-const sessionSecret =
-  process.env["SESSION_SECRET"] ||
-  (() => {
-    logger.warn(
-      "SESSION_SECRET not set — using an ephemeral secret; sessions reset on restart. Set SESSION_SECRET in the host env."
-    );
-    return randomBytes(32).toString("hex");
-  })();
+// Session secret. Order: SESSION_SECRET env (recommended) → a secret file in DATA_DIR (only when DATA_DIR is set,
+// so it survives a restart on a persistent volume) → an ephemeral random secret (sessions die on restart).
+// The session store is in-memory (express-session MemoryStore), so sessions are lost on every restart
+// regardless of the secret. The boot warning below says exactly which case applies.
+function resolveSessionSecret(): { secret: string; source: string } {
+  const fromEnv = process.env["SESSION_SECRET"];
+  if (fromEnv) return { secret: fromEnv, source: "env SESSION_SECRET" };
+  const dataDirSet = !!process.env["DATA_DIR"];
+  if (dataDirSet) {
+    const file = path.join(getDataDir(), "session-secret");
+    try {
+      if (fs.existsSync(file)) {
+        const saved = fs.readFileSync(file, "utf8").trim();
+        if (saved.length >= 32) return { secret: saved, source: "file in DATA_DIR" };
+      }
+      const created = randomBytes(32).toString("hex");
+      fs.mkdirSync(getDataDir(), { recursive: true });
+      fs.writeFileSync(file, created, { mode: 0o600 });
+      return { secret: created, source: "file in DATA_DIR (created)" };
+    } catch (err) {
+      logger.warn({ err: String(err) }, "could not read or write the session secret file in DATA_DIR");
+    }
+  }
+  return { secret: randomBytes(32).toString("hex"), source: "ephemeral (random per boot)" };
+}
+const resolvedSecret = resolveSessionSecret();
+logger.warn(
+  {
+    secretSource: resolvedSecret.source,
+    store: "MemoryStore",
+    dataDir: process.env["DATA_DIR"] || "(not set: cwd)",
+  },
+  resolvedSecret.source.startsWith("env")
+    ? "session store is MemoryStore: logins are lost on every restart or redeploy, even with SESSION_SECRET set"
+    : "SESSION_SECRET not set: logins are lost on every restart or redeploy. Set SESSION_SECRET in the host env, then log in again."
+);
+const sessionSecret = resolvedSecret.secret;
 app.use(
   session({
     secret: sessionSecret,
@@ -142,6 +171,25 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
 app.use("/api", healthRouter);
 app.use("/api", authRouter);
 app.use("/api", apiRouter);
+
+// Every /api error is a JSON answer the page can read. Oversize bodies get 413 payload-too-large.
+app.use("/api", (err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) return next(err);
+  const e = err as { type?: string; status?: number; statusCode?: number; message?: string };
+  const status = e?.status ?? e?.statusCode;
+  if (e?.type === "entity.too.large" || status === 413) {
+    logger.warn({ path: req.path, reason: String(e?.message ?? err) }, "api: payload too large");
+    res.status(413).json({ ...START_ERRORS.tooLarge() });
+    return;
+  }
+  if (status && status >= 400 && status < 500) {
+    logger.warn({ path: req.path, status, reason: String(e?.message ?? err) }, "api: bad request");
+    res.status(status).json({ code: "bad-request", error: "The request could not be read. Try again." });
+    return;
+  }
+  logger.error({ path: req.path, err: String(err) }, "api: unhandled error");
+  res.status(500).json({ code: "server-error", error: "The server hit an error. Try again in a moment." });
+});
 
 // Protected root — serve index.html
 app.get("/", requireAuth, (_req: Request, res: Response) => {
