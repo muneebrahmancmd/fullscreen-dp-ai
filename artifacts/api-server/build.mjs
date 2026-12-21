@@ -47,7 +47,6 @@ async function buildAll() {
       "baileys-core",
       "*.node",
       "sharp",
-      "jimp",
       "better-sqlite3",
       "sqlite3",
       "canvas",

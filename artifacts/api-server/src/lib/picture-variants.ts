@@ -1,52 +1,47 @@
-// Picture attempt sequence for one linked session.
+// Picture attempt ladder for one linked session. Highest quality and exact ratio first.
 //
-// Diagnosis (live log, 12:03 PKT): all 10 variants were refused with not-acceptable, including 540x960.
-// Stanza diff against Baileys 7.2.4 (updateProfilePicture, encoded with Baileys' own encoder):
-//   ours    to="s.whatsapp.net"  -> encoded as a RAW STRING token (no "@", jidDecode returns undefined)
-//   baileys to="@s.whatsapp.net" -> encoded as a JID node (S_WHATSAPP_NET)
-// Everything else in the iq is byte-identical. So every attempt was sent to a malformed target,
-// and the picture size was never the cause. pictureIq() below sends the Baileys constant.
+// Stanza: iq to=@s.whatsapp.net (Baileys S_WHATSAPP_NET), one picture type=image node. Proven by a live
+// accepted:true on the 405x720 rung (12:28 PKT), so the remaining question is only which picture size the
+// phone shows best. The ladder therefore starts with the largest exact-ratio picture and steps down only
+// on rejection.
 //
-// Ladder (most likely first; the tall 9:16 family leads, the square diagnostic comes last):
-//   D1 405x720 9:16, D2 360x640 9:16, D3 320x640 9:18, D4 288x640 9:20, D5 607x1080 9:16,
-//   D6 720x1280 9:16, D7 720x1280 9:16 with target = own LID, D8 720x1280 jimp encoder,
-//   D10 square 1080 edge-extend, D9 square 640 via Baileys updateProfilePicture (LAST RESORT, cover crop).
-// Tall variants stay inside the 9:16 … 9:20 band. Edge-copy only, never a crop or blur (except D9).
+// Order (for a 9:20 source; the same rungs apply to any band ratio with the exact canvas ratio):
+//   E1 exact 1080 wide q92   (passthrough of the browser JPEG when it already has this size)
+//   E2 exact 1080 wide q85
+//   E3 810  E4 720  E5 540  E6 486  E7 405  E8 360  E9 288 wide, exact ratio, q92
+//   F1 ratio 9:18 720 wide q92, F2 ratio 9:18 540 wide q92   (edge-extend, only if the source is not 9:18)
+//   G1 ratio 9:16 405x720 q92                               (edge-extend, only if the source is not 9:16)
+//   S1 square 1080x1080 q92                                 (edge-extend, LAST)
+//
+// Rules: no crop, no blur, no black or white bars. Exact ratio means no fill at all. The fill is edge-copy
+// only, and only when the canvas ratio differs from the source ratio. Tall variants stay inside 9:16 … 9:20.
 
 import sharp from "sharp";
-import { Jimp } from "jimp";
 import type { BinaryNode } from "@whiskeysockets/baileys";
-import { RATIO_9_16, RATIO_9_20 } from "./picture-ratio.js";
+import { RATIO_9_16, RATIO_9_20, type RatioPlan } from "./picture-ratio.js";
 
 /** Ban-safe spacing between picture attempts in one session (15 s; 5 s would be 12/min, above the 4/min target). */
 export const PICTURE_PACE_MS = 15_000;
-/** Hard cap on attempts in one session. */
-export const MAX_PICTURE_ATTEMPTS = 10;
+/** Hard cap on attempts in one session. Enough for the full ladder above (13 rungs for a 9:20 source). */
+export const MAX_PICTURE_ATTEMPTS = 13;
 /** A single picture query may take at most this long before it counts as rejected. */
 export const PICTURE_QUERY_TIMEOUT_MS = 20_000;
 
-/**
- * Same value as Baileys' S_WHATSAPP_NET (WABinary/jid-utils.js). The "@" matters: without it the
- * encoder writes the target as a plain string, not as a server JID. Locked by a test against Baileys.
- */
+/** Same value as Baileys' S_WHATSAPP_NET (WABinary/jid-utils.js). The "@" is required (see picture iq test). */
 export const S_WHATSAPP_NET = "@s.whatsapp.net";
 
-export type Encoder = "sharp" | "jimp";
-export type TargetMode = "none" | "own-lid";
-/** tall = edge-copy fill; square = 1:1 edge-copy (diagnostic); native = Baileys' own 640x640 cover crop. */
-export type VariantKind = "tall" | "square" | "native";
+export type VariantKind = "exact" | "fallback" | "square";
 
 export interface PictureVariant {
   name: string;
   width: number;
-  /** Explicit canvas height. When absent the height is width / targetRatio. */
-  height?: number;
-  /** Canvas aspect (width / height). Tall variants must stay inside 9:16 … 9:20. */
+  /** Canvas aspect (width / height). */
   targetRatio: number;
+  /** JPEG quality for the encode (ignored when the passthrough applies). */
   quality: number;
-  encoder: Encoder;
-  target: TargetMode;
   kind: VariantKind;
+  /** E1 only: when the input JPEG already has this exact size, send its bytes unchanged (no re-encode). */
+  passthroughIfSame: boolean;
 }
 
 export interface RenderedVariant {
@@ -54,59 +49,83 @@ export interface RenderedVariant {
   width: number;
   height: number;
   ratio: number;
-  quality: number;
-  encoder: Encoder;
-  fill: "none" | "extend-lr" | "extend-tb" | "baileys-cover";
+  /** Numeric quality, or "as-received" for a passthrough. */
+  quality: number | "as-received";
+  fill: "none" | "extend-lr" | "extend-tb";
+  passthrough: boolean;
 }
 
-/** Ordered attempt list for one session. Same list for every source; the render adapts to the source. */
-export function variantSequence(): PictureVariant[] {
-  const v = (name: string, width: number, targetRatio: number, o: Partial<PictureVariant> = {}): PictureVariant => ({
-    name, width, targetRatio, quality: 50, encoder: "sharp", target: "none", kind: "tall", ...o,
+const EXACT_WIDTHS: { width: number; quality: number }[] = [
+  { width: 1080, quality: 92 },
+  { width: 1080, quality: 85 },
+  { width: 810, quality: 92 },
+  { width: 720, quality: 92 },
+  { width: 540, quality: 92 },
+  { width: 486, quality: 92 },
+  { width: 405, quality: 92 },
+  { width: 360, quality: 92 },
+  { width: 288, quality: 92 },
+];
+
+const near = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+
+/** Ordered attempt list for one session, built from the source plan. */
+export function variantSequence(plan: Pick<RatioPlan, "targetRatio">): PictureVariant[] {
+  const T = plan.targetRatio;
+  const list: PictureVariant[] = [];
+  EXACT_WIDTHS.forEach((e, i) => {
+    const h = Math.round(e.width / T);
+    list.push({
+      name: `E${i + 1} exact ${e.width}x${h} q${e.quality}`,
+      width: e.width, targetRatio: T, quality: e.quality, kind: "exact", passthroughIfSame: i === 0,
+    });
   });
-  const list: PictureVariant[] = [
-    v("D1 tall 405x720 9:16", 405, RATIO_9_16),
-    v("D2 tall 360x640 9:16", 360, RATIO_9_16),
-    v("D3 tall 320x640 9:18", 320, 9 / 18),
-    v("D4 tall 288x640 9:20", 288, RATIO_9_20),
-    v("D5 tall 607x1080 9:16 (height 1080)", 607, RATIO_9_16, { height: 1080 }),
-    v("D6 tall 720x1280 9:16", 720, RATIO_9_16),
-    v("D7 tall 720x1280 9:16 target=own-LID", 720, RATIO_9_16, { target: "own-lid" }),
-    v("D8 tall 720x1280 9:16 jimp encoder", 720, RATIO_9_16, { encoder: "jimp" }),
-    v("D10 square-fallback 1080x1080 edge-extend", 1080, 1, { kind: "square" }),
-    v("D9 square-fallback 640x640 Baileys native (LAST RESORT, cover crop)", 640, 1, { kind: "native" }),
-  ];
+  if (!near(T, 0.5)) {
+    list.push({ name: "F1 ratio 9:18 720x1440 q92", width: 720, targetRatio: 0.5, quality: 92, kind: "fallback", passthroughIfSame: false });
+    list.push({ name: "F2 ratio 9:18 540x1080 q92", width: 540, targetRatio: 0.5, quality: 92, kind: "fallback", passthroughIfSame: false });
+  }
+  if (!near(T, RATIO_9_16)) {
+    list.push({ name: "G1 ratio 9:16 405x720 q92", width: 405, targetRatio: RATIO_9_16, quality: 92, kind: "fallback", passthroughIfSame: false });
+  }
+  list.push({ name: "S1 square-fallback 1080x1080 q92", width: 1080, targetRatio: 1, quality: 92, kind: "square", passthroughIfSame: false });
   return list.slice(0, MAX_PICTURE_ATTEMPTS);
 }
 
 export function variantDims(v: PictureVariant): { width: number; height: number } {
-  if (v.kind === "native") return { width: 640, height: 640 };
-  if (v.height) return { width: v.width, height: v.height };
   return { width: v.width, height: Math.round(v.width / v.targetRatio) };
 }
 
 /**
- * The iq node for a picture upload. Same shape as Baileys' updateProfilePicture:
- * to = S_WHATSAPP_NET, type set, xmlns w:profile:picture, one picture type=image node,
- * and a target attribute only when the target is not our own phone JID.
+ * The iq node for a picture upload. Same shape as Baileys' updateProfilePicture (self): to S_WHATSAPP_NET,
+ * type set, xmlns w:profile:picture, one picture type=image node, no target attribute.
  */
-export function pictureIq(image: Buffer, target?: string): BinaryNode {
+export function pictureIq(image: Buffer): BinaryNode {
   return {
     tag: "iq",
-    attrs: { to: S_WHATSAPP_NET, type: "set", xmlns: "w:profile:picture", ...(target ? { target } : {}) },
+    attrs: { to: S_WHATSAPP_NET, type: "set", xmlns: "w:profile:picture" },
     content: [{ tag: "picture", attrs: { type: "image" }, content: image }],
   };
 }
 
-/** Render one variant (not used for native). Edge-copy fill only; the image is never cropped or blurred. */
+/**
+ * Render one variant from the normalized input. Exact ratio: resize only, no fill. Ratio change: edge-copy
+ * fill only. The image is never cropped or blurred, and the fill is never black or white.
+ */
 export async function renderVariant(input: Buffer, sourceRatio: number, v: PictureVariant): Promise<RenderedVariant> {
-  if (v.kind === "native") throw new Error("native variant is sent through Baileys, not rendered here");
   const { width: cw, height: ch } = variantDims(v);
+
+  if (v.passthroughIfSame) {
+    const m = await sharp(input).metadata();
+    if (m.format === "jpeg" && m.width === cw && m.height === ch && (!m.orientation || m.orientation === 1)) {
+      return { buf: input, width: cw, height: ch, ratio: cw / ch, quality: "as-received", fill: "none", passthrough: true };
+    }
+  }
+
   const base = sharp(input).rotate();
   let working: Buffer;
   let fill: RenderedVariant["fill"] = "none";
 
-  if (Math.abs(v.targetRatio - sourceRatio) < 1e-6) {
+  if (near(v.targetRatio, sourceRatio)) {
     working = await base.resize(cw, ch, { fit: "fill", kernel: "lanczos3" }).toBuffer();
   } else if (v.targetRatio > sourceRatio) {
     // Canvas is wider than the source: fit to height, extend left/right with edge pixels.
@@ -126,17 +145,12 @@ export async function renderVariant(input: Buffer, sourceRatio: number, v: Pictu
     }).toBuffer();
   }
 
-  // Exact final size (rounding only), sRGB, metadata stripped, then the variant's JPEG encoder.
-  const sized = await sharp(working).resize(cw, ch, { fit: "fill", kernel: "lanczos3" }).toColourspace("srgb").toBuffer();
-  let buf: Buffer;
-  if (v.encoder === "jimp") {
-    const png = await sharp(sized).png().toBuffer();
-    const img = await Jimp.read(png);
-    buf = Buffer.from(await img.getBuffer("image/jpeg", { quality: v.quality }));
-  } else {
-    buf = await sharp(sized).jpeg({ quality: v.quality, progressive: false, chromaSubsampling: "4:2:0" }).toBuffer();
-  }
-  return { buf, width: cw, height: ch, ratio: cw / ch, quality: v.quality, encoder: v.encoder, fill };
+  // One encode: exact size, sRGB, metadata stripped. 4:4:4 chroma at q90+ so colour edges stay sharp.
+  const buf = await sharp(working).resize(cw, ch, { fit: "fill", kernel: "lanczos3" })
+    .toColourspace("srgb")
+    .jpeg({ quality: v.quality, progressive: false, chromaSubsampling: v.quality >= 90 ? "4:4:4" : "4:2:0" })
+    .toBuffer();
+  return { buf, width: cw, height: ch, ratio: cw / ch, quality: v.quality, fill, passthrough: false };
 }
 
 /** True when a band ratio is inside 9:16 … 9:20 (small tolerance for rounding). */

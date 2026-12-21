@@ -35,12 +35,13 @@ test("size: a picture with no size is refused with a code", () => {
 });
 
 test("compression: the first quality under the cap wins; later steps are not tried", async () => {
-  const bytes: Record<string, number> = { "0.85": 3_000_000, "0.75": 2_500_000, "0.65": 1_900_000, "0.55": 1_000_000 };
+  // q0.95 is over the cap, q0.92 too, q0.88 too; q0.85 fits: that is the first quality under the cap.
+  const bytes: Record<string, number> = { "0.95": 3_000_000, "0.92": 2_800_000, "0.88": 2_500_000, "0.85": 1_900_000 };
   const seen: number[] = [];
   const r = await UP.chooseEncoding(async (q: number) => { seen.push(q); return { bytes: bytes[String(q)] }; }, UP.PAYLOAD_CAP_BYTES, UP.QUALITY_STEPS);
   assert.equal(r.ok, true);
-  assert.equal(r.quality, 0.65);
-  assert.deepEqual(seen, [0.85, 0.75, 0.65]);
+  assert.equal(r.quality, 0.85);
+  assert.deepEqual(seen, [0.95, 0.92, 0.88, 0.85]);
 });
 
 test("compression: still over the cap at the lowest quality → not ok, every step recorded", async () => {
@@ -49,9 +50,10 @@ test("compression: still over the cap at the lowest quality → not ok, every st
   assert.equal(r.tries.length, UP.QUALITY_STEPS.length);
 });
 
-test("compression: the payload cap is 2 MB and the quality ladder starts at 0.85", () => {
+test("compression: the payload cap is 2 MB and the quality ladder starts at the highest quality, q0.95", () => {
   assert.equal(UP.PAYLOAD_CAP_BYTES, 2 * 1024 * 1024);
-  assert.equal(UP.QUALITY_STEPS[0], 0.85);
+  assert.equal(UP.QUALITY_STEPS[0], 0.95);
+  assert.deepEqual(UP.QUALITY_STEPS, [...UP.QUALITY_STEPS].sort((a: number, b: number) => b - a), "strictly highest first");
 });
 
 test("retry: 5 tries with backoff 1 s, 2 s, 4 s, 8 s (capped)", () => {
