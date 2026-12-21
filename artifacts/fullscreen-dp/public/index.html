@@ -618,8 +618,9 @@
     const STEP_PERCENTAGES = [12, 30, 48, 65, 85, 100];
 
     let socketId = null;
-    let uploadedFile = null;
-    let uploadedBase64 = null;
+    // The picked picture lives in page memory (a Blob copy) from selection on. Start never reads the device file again.
+    let picture = null;       // { blob, name, size, via, format }
+    let pictureSeq = 0;       // selection counter: a stale read never overwrites a newer selection
     let currentPct = 0;
     let previewObjectUrl = null;
     let sessionEndsAt = 0;
@@ -703,30 +704,39 @@
     });
 
     // File input
-    document.getElementById('fileInput').addEventListener('change', function() {
-      const file = this.files[0];
-      if (!file) return;
-      if (file.size > SOURCE_LIMIT_BYTES) {
-        uploadedFile = null;
-        this.value = '';
-        showFormError('This file is too large to read (' + (file.size / 1048576).toFixed(1) + ' MB). Choose a smaller picture.');
-        startLog('size-check REJECTED bytes=' + file.size + ' source-limit=' + SOURCE_LIMIT_BYTES);
-        return;
-      }
-      uploadedFile = file;
-      startLog('file selected name=' + file.name + ' bytes=' + file.size);
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        uploadedBase64 = e.target.result;
+    function showPicturePreview(blob) {
+      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+      previewObjectUrl = URL.createObjectURL(blob);
+      const pv = document.getElementById('previewImg');
+      pv.onerror = () => startLog('preview not shown by this browser (format); the picture is still sent and converted on Start');
+      pv.src = previewObjectUrl;
+      document.getElementById('uploadDefault').style.display = 'none';
+      document.getElementById('uploadPreview').style.display = 'flex';
+    }
 
-        // Preview straight from the file bytes (WebP, JPEG, PNG). If this browser cannot show the format, say so; the server still converts it.
-        const pv = document.getElementById('previewImg');
-        pv.onerror = () => startLog('preview not shown by this browser (format); the picture will still be converted on Start');
-        pv.src = uploadedBase64;
-        document.getElementById('uploadDefault').style.display = 'none';
-        document.getElementById('uploadPreview').style.display = 'flex';
-      };
-      reader.readAsDataURL(file);
+    // Selection: copy the bytes into memory NOW. Android Chrome can revoke the file reference after selection
+    // (NotReadableError), so the copy is the only source for preview, Start and retries.
+    document.getElementById('fileInput').addEventListener('change', async function() {
+      const file = this.files && this.files[0];
+      const seq = ++pictureSeq;
+      if (!file) return;
+      picture = null;
+      hideFormError();
+      startLog('file selected name=' + file.name + ' bytes=' + file.size + ' type=' + (file.type || '(none)') + ' — reading into page memory');
+      try {
+        const cached = await UploadPrep.cachePicture(file);
+        if (seq !== pictureSeq) { startLog('stale read ignored (a newer selection replaced it)'); return; }
+        picture = cached;
+        startLog('picture cached in page memory: ' + cached.name + ' ' + Math.round(cached.size / 1024) + ' KB via ' + cached.via + ', format ' + cached.format);
+        showPicturePreview(cached.blob);
+      } catch (err) {
+        if (seq !== pictureSeq) return;
+        picture = null;
+        this.value = '';
+        startLog('read FAILED at selection code=' + (err && err.code ? err.code : 'error') + ' name=' + (err && err.name ? err.name : 'Error') + ' message=' + (err && err.message ? err.message : ''));
+        if (err && err.code === 'source-too-large') showFormError(err.message);
+        else showFormError('Could not read this picture from your phone. Picture dobara select karein: choose the picture again (Gallery / Photos).');
+      }
     });
 
     // Client-side mirror of the server's normalizePhone() (server is authoritative).
@@ -792,9 +802,8 @@
         const problem = phoneProblem(document.getElementById('phoneInput').value);
         if (problem) { showFormError(problem); return; }
       }
-      if (!uploadedFile) { showFormError('Please select an image first.'); return; }
-      startLog('start pressed type=picture mode=' + connectMode + ' bytes=' + uploadedFile.size);
-      if (uploadedFile.size > SOURCE_LIMIT_BYTES) { showFormError('This file is too large to read. Choose a smaller picture.'); return; }
+      if (!picture) { showFormError('Please select an image first. (No picture in memory: Picture dobara select karein.)'); return; }
+      startLog('start pressed type=picture mode=' + connectMode + ' cached-bytes=' + picture.size + ' via=' + picture.via);
 
       if (!socketId) {
         startLog('waiting for socket (max 5 s)');
@@ -813,7 +822,13 @@
       btn.disabled = true;
       let prepared;
       try {
-        prepared = await UploadPrep.prepareImage(uploadedFile, { allowPassthrough: true, onProgress: (p) => { btn.textContent = 'Preparing picture… ' + p + '%'; } });
+        const onP = (p) => { btn.textContent = 'Preparing picture… ' + p + '%'; };
+        try {
+          prepared = await UploadPrep.prepareImage(picture.blob, { allowPassthrough: true, onProgress: onP });
+        } catch (firstErr) {
+          startLog('prepare try 1 failed code=' + (firstErr && firstErr.code ? firstErr.code : 'error') + ' name=' + (firstErr && firstErr.name ? firstErr.name : 'Error') + ' message=' + (firstErr && firstErr.message ? firstErr.message : '') + ' — retrying from the cached bytes');
+          prepared = await UploadPrep.prepareImage(picture.blob, { allowPassthrough: true, onProgress: onP });
+        }
       } catch (err) {
         btn.disabled = false; btn.textContent = btnText;
         startLog('prepare FAILED code=' + (err && err.code ? err.code : 'error') + ' ' + (err && err.message ? err.message : ''));
@@ -822,7 +837,7 @@
       }
       btn.textContent = btnText;
       if (prepared.passthrough) {
-        startLog('browser could not decode this file (' + prepared.reason + '); sending the original (' + Math.round(prepared.bytes / 1024) + ' KB) and the server converts it to JPEG');
+        startLog('client prep not used (' + prepared.reason + '); sending the cached original (' + Math.round(prepared.bytes / 1024) + ' KB), the server converts it to JPEG');
       } else {
         startLog('prepared picture: source ' + prepared.sourceWidth + 'x' + prepared.sourceHeight + ' (ratio ' + prepared.sourceRatio.toFixed(4) + ') → ' + prepared.width + 'x' + prepared.height + ' (ratio ' + prepared.outputRatio.toFixed(4) + '), ' + Math.round(prepared.bytes / 1024) + ' KB, JPEG q' + prepared.quality + (prepared.scaled ? ', downscaled' : ', no resize'));
       }
@@ -937,7 +952,7 @@
       flowActive = false;
       stopCountdown();
       animatePct(100, () => {
-        document.getElementById('successImg').src = uploadedBase64 || '';
+        document.getElementById('successImg').src = previewObjectUrl || '';
         wireShareButtons();   // was never called before: share links stayed inert
         showScreen('screenSuccess');
       });
@@ -1064,8 +1079,8 @@
     function restart() {
       if (socketId) socket.emit('cancel');
       flowActive = false;
-      uploadedFile = null;
-      uploadedBase64 = null;
+      picture = null;
+      if (previewObjectUrl) { URL.revokeObjectURL(previewObjectUrl); previewObjectUrl = null; }
       document.getElementById('phoneInput').value = '';
       document.getElementById('fileInput').value = '';
       document.getElementById('uploadDefault').style.display = 'flex';

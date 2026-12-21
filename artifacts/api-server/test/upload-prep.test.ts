@@ -137,3 +137,50 @@ test("classify: an unreadable picture (400 unreadable-picture) stops with the se
   assert.equal(v.kind, "unreadable");
   assert.match(v.message, /JPEG, PNG or WebP/);
 });
+
+// ── Android NotReadableError: the picked file is read once into memory; later reads never touch the device file.
+
+function staleFile(bytes: Uint8Array, name: string, failAfter: number): any {
+  let reads = 0;
+  return {
+    name, type: "image/jpeg", size: bytes.length,
+    arrayBuffer: async () => {
+      reads++;
+      if (reads > failAfter) throw Object.assign(new Error("The requested file could not be read, possibly due to permission problems that have occurred after a reference to a file was acquired."), { name: "NotReadableError" });
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+  };
+}
+
+test("stale file: first read succeeds, every later read fails → the cached copy still has the same bytes (Start can use it)", async () => {
+  const fs2 = require("fs");
+  const path2 = require("path");
+  const jpg = fs2.readFileSync(path2.join(__dirname2(), "..", "test", "fixtures", "poster-1080x2400.webp"));
+  const f = staleFile(new Uint8Array(jpg), "poster.jpg", 1);
+  const cached = await UP.cachePicture(f);                 // read 1 at selection: ok
+  assert.equal(cached.size, jpg.length);
+  assert.equal(cached.via, "arrayBuffer");
+  assert.equal(cached.format, "webp", "format read from the bytes, not the name");
+  await assert.rejects(f.arrayBuffer(), (e: any) => e.name === "NotReadableError", "the device file is now unreadable");
+  const again = new Uint8Array(await cached.blob.arrayBuffer());  // Start reads only the cached Blob
+  assert.deepEqual(Buffer.from(again), jpg);
+});
+
+test("read fails at selection (no FileReader in Node): clear read-failed error with both reader errors named", async () => {
+  const dead = { name: "p.jpg", size: 10, arrayBuffer: async () => { throw Object.assign(new Error("permission"), { name: "NotReadableError" }); } };
+  await assert.rejects(UP.cachePicture(dead), (e: any) => e.code === "read-failed" && /arrayBuffer NotReadableError/.test(e.message));
+});
+
+test("size: a file over the 40 MB read limit is refused at selection, before any read", async () => {
+  let read = false;
+  const big = { name: "huge.jpg", size: 41 * 1024 * 1024, arrayBuffer: async () => { read = true; return new ArrayBuffer(1); } };
+  await assert.rejects(UP.cachePicture(big), (e: any) => e.code === "source-too-large");
+  assert.equal(read, false);
+});
+
+test("pass-through rules: any client prep failure within the 10 MB server limit is sent as-is (not source-too-large)", () => {
+  assert.equal(UP.canPassThrough(Object.assign(new Error("e"), { code: "encode-failed" }), 3 * 1024 * 1024), true);
+  assert.equal(UP.canPassThrough(Object.assign(new Error("r"), { code: "read-failed" }), 1024), true);
+  assert.equal(UP.canPassThrough(Object.assign(new Error("d"), { code: "decode-failed" }), 10 * 1024 * 1024), true);
+  assert.equal(UP.canPassThrough(Object.assign(new Error("d"), { code: "decode-failed" }), 10 * 1024 * 1024 + 1), false);
+});
