@@ -1,3 +1,4 @@
+import sharp from "sharp";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -69,9 +70,11 @@ class FakeSock extends EventEmitter implements LinkSocket {
   authState = { creds: { registered: false, me: { id: "923001234567:3@s.whatsapp.net" } } };
   pairCalls: string[] = [];
   pairCodes = ["ABCD1234", "EFGH5678"];
-  picCalls: { jid: string; size: number; dims?: { width: number; height: number } }[] = [];
+  picCalls: { jid: string; size: number; dims?: { width: number; height: number }; nodes: string[]; previewDims?: { width: number; height: number } }[] = [];
+  queryCalls = 0;
   picFailures = 0;
-  picRefusals = 0; // WhatsApp refuses the size (not-acceptable)
+  picRefusals = 0; // WhatsApp refuses the attempt
+  picRefusalMsg = "not-acceptable";
   logoutCalls = 0;
   sent: string[] = [];
   ended = 0;
@@ -79,16 +82,30 @@ class FakeSock extends EventEmitter implements LinkSocket {
     this.pairCalls.push(phone);
     return this.pairCodes[this.pairCalls.length - 1] ?? "ZZZZ9999";
   }
-  async updateProfilePicture(jid: string, content: Buffer, dims?: { width: number; height: number }) {
+  // The raw stanza sent in production (sock.query): one picture node, plus a preview node when the variant has one.
+  async query(node: { tag: string; attrs: Record<string, string>; content: { tag: string; attrs: Record<string, string>; content: Buffer }[] }) {
+    if (node.attrs.xmlns === "md") return {}; // companion-device removal (unlink), not a picture attempt
+    this.queryCalls++;
+    if (node.attrs.xmlns !== "w:profile:picture" || node.attrs.to !== "s.whatsapp.net") throw new Error("bad iq attrs");
+    const img = node.content.find((c) => c.attrs.type === "image")!;
+    const prev = node.content.find((c) => c.attrs.type === "preview");
     if (this.picRefusals > 0) {
       this.picRefusals--;
-      throw new Error("not-acceptable");
+      throw new Error(this.picRefusalMsg);
     }
     if (this.picFailures > 0) {
       this.picFailures--;
       throw new Error("temporary upload failure");
     }
-    this.picCalls.push({ jid, size: content.length, dims });
+    const meta = await sharp(img.content).metadata();
+    const pm = prev ? await sharp(prev.content).metadata() : undefined;
+    this.picCalls.push({
+      jid: this.authState.creds.me!.id.split(":")[0] + "@s.whatsapp.net",
+      size: img.content.length,
+      dims: { width: meta.width!, height: meta.height! },
+      nodes: node.content.map((c) => c.attrs.type),
+      previewDims: pm ? { width: pm.width!, height: pm.height! } : undefined,
+    });
   }
   async sendMessage(jid: string, c: { text: string }) {
     this.sent.push(jid + ":" + c.text.slice(0, 10));
@@ -393,9 +410,24 @@ test("concurrency cap queues the extra flow until a slot is released", async () 
   assert.equal(activeFlowCount(), 0);
 });
 
-// ── RATIO-7: ladder steps down only on rejection; pairing and QR auto-unlink ──
+// ── Picture variants in one linked session: order, preview node, ratio fallback, pacing, caps, auto-unlink ──
 
-test("picture ladder: WhatsApp refuses 1080 (not-acceptable) → steps down to 720 and is accepted", async () => {
+test("variants: A1 (baileys-standard, one picture node, 1080x1920) is tried first and accepted", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = false;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await a.done;
+  const c = h.socks[0].picCalls;
+  assert.equal(c.length, 1, "one accepted upload");
+  assert.equal(h.socks[0].queryCalls, 1, "accepted on the first attempt");
+  assert.deepEqual(c[0].nodes, ["image"], "A1 sends exactly one picture node (Baileys standard)");
+  assert.deepEqual(c[0].dims, { width: 1080, height: 1920 });
+  assert.equal(h.socks[0].logoutCalls, 1, "device unlinked after success");
+});
+
+test("variants: A1 refused → A2 (same size + 96x96 preview node) accepted", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -403,12 +435,31 @@ test("picture ladder: WhatsApp refuses 1080 (not-acceptable) → steps down to 7
   h.socks[0].picRefusals = 1;
   h.socks[0].emit("connection.update", { connection: "open" });
   await a.done;
-  assert.equal(h.socks[0].picCalls.length, 1, "one accepted upload");
-  assert.deepEqual(h.socks[0].picCalls[0].dims, { width: 720, height: 1280 }, "accepted at ladder step 2");
-  assert.equal(h.socks[0].logoutCalls, 1, "device unlinked after success");
+  const c = h.socks[0].picCalls;
+  assert.equal(c.length, 1);
+  assert.equal(h.socks[0].queryCalls, 2, "second attempt is the preview variant");
+  assert.deepEqual(c[0].nodes, ["image", "preview"]);
+  assert.deepEqual(c[0].previewDims, { width: 96, height: 96 }, "preview is a 96x96 square");
+  assert.deepEqual(c[0].dims, { width: 1080, height: 1920 });
+  assert.equal(h.socks[0].logoutCalls, 1);
 });
 
-test("picture ladder: refused at every step → profile_failed, device unlinked", async () => {
+test("variants: refused A1–B1 (six attempts) → C1 ratio fallback 9:18 at 720 (edge-copy, in band) accepted", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = false;
+  h.socks[0].picRefusals = 6;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await a.done;
+  const c = h.socks[0].picCalls;
+  assert.equal(c.length, 1);
+  assert.equal(h.socks[0].queryCalls, 7, "six refused, seventh accepted");
+  assert.deepEqual(c[0].dims, { width: 720, height: 1440 }, "9:18 fallback at 720 wide");
+  assert.equal(h.socks[0].logoutCalls, 1);
+});
+
+test("variants: refused at every variant → profile_failed after the capped list, device unlinked", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -417,7 +468,35 @@ test("picture ladder: refused at every step → profile_failed, device unlinked"
   h.socks[0].emit("connection.update", { connection: "open" });
   await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "profile_failed");
   assert.equal(h.socks[0].picCalls.length, 0, "nothing accepted");
+  assert.equal(h.socks[0].queryCalls, 8, "9:16 source: 8 distinct variants, each tried once");
   assert.equal(h.socks[0].logoutCalls, 1, "device unlinked on failure");
+});
+
+test("variants: 15 s ban-safe pacing between attempts, never before the first", async () => {
+  const h = harness();
+  const waits: number[] = [];
+  const a = startLinkAttempt(baseOpts(h, "qr", { sleep: async (ms: number) => { waits.push(ms); } }));
+  await tick();
+  h.socks[0].authState.creds.registered = false;
+  h.socks[0].picRefusals = 99;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await assert.rejects(a.done);
+  const picWaits = waits.filter((ms) => ms === 15000);
+  assert.equal(picWaits.length, h.socks[0].queryCalls - 1, "one wait between each pair of attempts");
+  assert.equal(h.socks[0].queryCalls, 8);
+});
+
+test("variants: rate-overlimit stops the picture attempts at once (no retry inside the penalty) and unlinks", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = false;
+  h.socks[0].picRefusals = 99;
+  h.socks[0].picRefusalMsg = "rate-overlimit";
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "profile_failed");
+  assert.equal(h.socks[0].queryCalls, 1, "stopped after the first rate-overlimit");
+  assert.equal(h.socks[0].logoutCalls, 1, "device unlinked");
 });
 
 test("pairing mode: after pairing, the device is auto-unlinked once the picture is set", async () => {

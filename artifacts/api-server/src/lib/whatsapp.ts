@@ -8,7 +8,8 @@ import type { Server as SocketIOServer } from "socket.io";
 import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
-import { planPicture, renderPicture, makePreview, PICTURE_LADDER } from "./picture-ratio.js";
+import { planPicture } from "./picture-ratio.js";
+import { variantSequence, renderVariant, makePreview96, inBand, PICTURE_PACE_MS, MAX_PICTURE_ATTEMPTS } from "./picture-variants.js";
 
 const socketGen = new WeakMap<LinkSocket, number>();
 const sockGen = (sock: LinkSocket): string => String(socketGen.get(sock) ?? "?");
@@ -405,8 +406,10 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     log("ready: setting profile picture", { jid: maskPhone(jid.split("@")[0]), imageBytes: o.image.length });
     emit("step", { index: 3, status: "done" });
 
-    // RATIO-7: render per ladder step (1080 → 720 → 540 → 405). Step down only when WhatsApp rejects a step.
-    // Transient errors retry the same step (up to 3 tries). Every attempt is logged with input, output, ratio, accepted, KB.
+    // Picture attempts in ONE linked session: variant order is most-likely-first (see picture-variants.ts).
+    // Every attempt is logged (variant, input/output, ratio, preview, KB, format, accepted, reason).
+    // Paced ban-safe (PICTURE_PACE_MS between attempts), capped at MAX_PICTURE_ATTEMPTS. Stops on success,
+    // on rate-overlimit (back off, no retry inside the penalty) or when the connection has closed.
     let lastErr: unknown = null;
     let usedVariant: { width: number; height: number; buf: Buffer } | null = null;
     let plan: Awaited<ReturnType<typeof planPicture>> | null = null;
@@ -415,41 +418,47 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     } catch (err) {
       lastErr = err;
     }
-    const preview = plan ? await makePreview(o.image).catch(() => undefined) : undefined;
-    const ladderTried: number[] = [];
-    ladder: for (const ladderWidth of plan ? PICTURE_LADDER : []) {
-      ladderTried.push(ladderWidth);
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const rendered = await renderPicture(o.image, plan!, ladderWidth);
-        const base = {
-          ladderWidth,
-          attempt,
-          input: `${plan!.sourceW}x${plan!.sourceH}`,
-          inputRatio: Number(plan!.sourceRatio.toFixed(4)),
-          mode: plan!.mode,
-          output: `${rendered.width}x${rendered.height}`,
-          outputRatio: Number(rendered.ratio.toFixed(4)),
-          KB: Math.round(rendered.buf.length / 1024),
-        };
-        try {
-          if (sock.query) {
-            await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content: [{ tag: "picture", attrs: { type: "image" }, content: rendered.buf }, ...(preview ? [{ tag: "picture", attrs: { type: "preview" }, content: preview }] : [])] });
-          } else {
-            await sock.updateProfilePicture(jid, rendered.buf, { width: rendered.width, height: rendered.height });
-          }
-          log("picture attempt", { ...base, accepted: true });
-          lastErr = null;
-          usedVariant = { width: rendered.width, height: rendered.height, buf: rendered.buf };
-          break ladder;
-        } catch (err) {
-          lastErr = err;
-          const reason = String(err instanceof Error ? err.message : err).slice(0, 160);
-          const refused = reason.includes("not-acceptable");
-          log("picture attempt", { ...base, accepted: false, reason, stepDown: refused });
-          if (refused) continue ladder; // WhatsApp refused this size: next ladder step
-          // Transient failure: retry this step. Three transient failures end the picture (no step-down).
-          if (attempt < 3) await sleep(1200 * attempt); else break ladder;
-        }
+    const variants = plan ? variantSequence(plan) : [];
+    log("picture variants planned", { count: variants.length, cap: MAX_PICTURE_ATTEMPTS, pacingMs: PICTURE_PACE_MS, order: variants.map((x) => x.name) });
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i]!;
+      if (i > 0) await sleep(PICTURE_PACE_MS);
+      const rendered = await renderVariant(o.image, plan!, v);
+      const previewTile = v.preview ? await makePreview96(o.image).catch(() => undefined) : undefined;
+      const base = {
+        attempt: i + 1,
+        of: variants.length,
+        variant: v.name,
+        input: `${plan!.sourceW}x${plan!.sourceH}`,
+        inputRatio: Number(plan!.sourceRatio.toFixed(4)),
+        mode: plan!.mode,
+        output: `${rendered.width}x${rendered.height}`,
+        outputRatio: Number(rendered.ratio.toFixed(4)),
+        outputInBand: inBand(rendered.ratio),
+        fill: rendered.fill,
+        KB: Math.round(rendered.buf.length / 1024),
+        format: `jpeg ${rendered.progressive ? "progressive" : "baseline"} q${rendered.quality} 4:2:0 srgb metadata-stripped`,
+        nodes: previewTile ? "picture(image)+picture(preview)" : "picture(image)",
+        previewDims: previewTile ? `${previewTile.width}x${previewTile.height}` : "none",
+        previewKB: previewTile ? Math.round(previewTile.buf.length / 1024) : 0,
+      };
+      try {
+        if (!sock.query) throw new Error("socket has no query function");
+        const content = [
+          { tag: "picture", attrs: { type: "image" }, content: rendered.buf },
+          ...(previewTile ? [{ tag: "picture", attrs: { type: "preview" }, content: previewTile.buf }] : []),
+        ];
+        await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content });
+        log("picture attempt", { ...base, accepted: true });
+        lastErr = null;
+        usedVariant = { width: rendered.width, height: rendered.height, buf: rendered.buf };
+        break;
+      } catch (err) {
+        const reason = String(err instanceof Error ? err.message : err).slice(0, 160);
+        log("picture attempt", { ...base, accepted: false, reason });
+        lastErr = err;
+        if (/rate-overlimit/i.test(reason)) { log("rate-overlimit: picture attempts stopped (no retry inside the penalty)"); break; }
+        if (/connection closed/i.test(reason)) break;
       }
     }
     if (!usedVariant && !lastErr) lastErr = new Error("no picture size was accepted");
