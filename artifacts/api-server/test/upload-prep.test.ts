@@ -35,24 +35,26 @@ test("size: a picture with no size is refused with a code", () => {
 });
 
 test("compression: the first quality under the cap wins; later steps are not tried", async () => {
-  // q0.95 is over the cap, q0.92 too, q0.88 too; q0.85 fits: that is the first quality under the cap.
-  const bytes: Record<string, number> = { "0.95": 3_000_000, "0.92": 2_800_000, "0.88": 2_500_000, "0.85": 1_900_000 };
+  // q1.00 is over the cap, q0.95 too, q0.9 too; q0.85 fits: that is the first quality under the cap.
+  const bytes: Record<string, number> = { "1": 12_000_000, "0.95": 10_000_000, "0.9": 9_600_000, "0.85": 8_900_000 };
   const seen: number[] = [];
   const r = await UP.chooseEncoding(async (q: number) => { seen.push(q); return { bytes: bytes[String(q)] }; }, UP.PAYLOAD_CAP_BYTES, UP.QUALITY_STEPS);
   assert.equal(r.ok, true);
   assert.equal(r.quality, 0.85);
-  assert.deepEqual(seen, [0.95, 0.92, 0.88, 0.85]);
+  assert.deepEqual(seen, [1, 0.95, 0.9, 0.85]);
 });
 
 test("compression: still over the cap at the lowest quality → not ok, every step recorded", async () => {
-  const r = await UP.chooseEncoding(async () => ({ bytes: 9_000_000 }), UP.PAYLOAD_CAP_BYTES, UP.QUALITY_STEPS);
+  const r = await UP.chooseEncoding(async () => ({ bytes: 10_000_000 }), UP.PAYLOAD_CAP_BYTES, UP.QUALITY_STEPS);
   assert.equal(r.ok, false);
   assert.equal(r.tries.length, UP.QUALITY_STEPS.length);
 });
 
-test("compression: the payload cap is 2 MB and the quality ladder starts at the highest quality, q0.95", () => {
-  assert.equal(UP.PAYLOAD_CAP_BYTES, 2 * 1024 * 1024);
-  assert.equal(UP.QUALITY_STEPS[0], 0.95);
+test("compression: the payload cap is 9 MB (under the 10 MB server limit) and the ladder starts at q1.00, then q0.95", () => {
+  assert.equal(UP.PAYLOAD_CAP_BYTES, 9 * 1024 * 1024);
+  assert.equal(UP.QUALITY_STEPS[0], 1);
+  assert.equal(UP.QUALITY_STEPS[1], 0.95);
+  assert.equal(UP.MAX_WIDTH, 2160, "no 1080 downscale: the browser keeps up to 2160 wide");
   assert.deepEqual(UP.QUALITY_STEPS, [...UP.QUALITY_STEPS].sort((a: number, b: number) => b - a), "strictly highest first");
 });
 

@@ -9,11 +9,11 @@
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.UploadPrep = api;
 })(typeof window !== "undefined" ? window : globalThis, function () {
-  var MAX_WIDTH = 1080;
-  var PAYLOAD_CAP_BYTES = 2 * 1024 * 1024;
+  var MAX_WIDTH = 2160; // top rung: 2160x4800 (9:20). Only ever downscales.
+  var PAYLOAD_CAP_BYTES = 9 * 1024 * 1024; // under the 10 MB server limit, so a high-quality file is not forced down
   var SOURCE_LIMIT_BYTES = 40 * 1024 * 1024; // refuse to decode absurdly large files
   var SERVER_LIMIT_BYTES = 10 * 1024 * 1024; // the server's picture limit: a file this small may be sent as-is
-  // Highest quality first: q0.95 is used unless the payload is over the 2 MB cap, then the next step down.
+  // Highest quality first: q1.00, then q0.95. A lower step is used only when the payload is over the cap.
   // Average colour of the opaque border pixels; white only when the border is fully transparent.
   function edgeColourOf(imageData) {
     var d = imageData.data, w = imageData.width, h = imageData.height;
@@ -28,7 +28,7 @@
     if (!n) return { r: 255, g: 255, b: 255 };
     return { r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n) };
   }
-  var QUALITY_STEPS = [0.95, 0.92, 0.88, 0.85, 0.75, 0.65, 0.55];
+  var QUALITY_STEPS = [1.0, 0.95, 0.9, 0.85, 0.75, 0.65, 0.55];
   var START_TRIES = 5;
   var BACKOFF_MS = [1000, 2000, 4000, 8000];
 

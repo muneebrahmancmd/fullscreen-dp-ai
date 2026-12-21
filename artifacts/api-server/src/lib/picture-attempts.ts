@@ -24,10 +24,12 @@ export interface AttemptPayload {
   buf: Buffer;
   width: number;
   height: number;
-  /** Numeric quality, or "as-received" for a passthrough. */
-  quality: number | "as-received";
+  /** Quality of the bytes sent (requested, or estimated for a passthrough). */
+  quality: number;
+  qualityNote: "requested" | "estimated";
   fill: string;
   passthrough: boolean;
+  upscaled: boolean;
 }
 
 export interface AttemptDeps {
@@ -48,10 +50,12 @@ export interface AcceptedPicture {
   width: number;
   height: number;
   ratio: number;
-  quality: number | "as-received";
+  quality: number;
+  qualityNote: "requested" | "estimated";
   KB: number;
   fill: string;
   passthrough: boolean;
+  upscaled: boolean;
   attempts: number;
 }
 
@@ -73,9 +77,11 @@ const sizeOf = (p: AttemptPayload) => ({
   output: `${p.width}x${p.height}`,
   ratio: Number((p.width / p.height).toFixed(4)),
   quality: p.quality,
+  qualityNote: p.qualityNote,
   KB: Math.round(p.buf.length / 1024),
   fill: p.fill,
   passthrough: p.passthrough,
+  upscaled: p.upscaled,
 });
 
 export async function runPictureAttempts(d: AttemptDeps): Promise<AttemptOutcome> {
@@ -104,7 +110,7 @@ export async function runPictureAttempts(d: AttemptDeps): Promise<AttemptOutcome
     sent++;
     d.emit("progress", { percent: attemptPercent(i, total, false), message: `Picture attempt ${label}: ${v.name} — sending` });
 
-    const meta = { attempt: i + 1, of: total, variant: v.name, kind: v.kind, toJidType: "server" };
+    const meta = { attempt: i + 1, of: total, variant: v.name, width: v.width, height: v.height, targetQuality: v.quality, toJidType: "server" };
     let payload: AttemptPayload | null = null;
     try {
       payload = await d.render(v);
@@ -118,9 +124,11 @@ export async function runPictureAttempts(d: AttemptDeps): Promise<AttemptOutcome
         height: payload.height,
         ratio: Number((payload.width / payload.height).toFixed(4)),
         quality: payload.quality,
+        qualityNote: payload.qualityNote,
         KB: Math.round(payload.buf.length / 1024),
         fill: payload.fill,
         passthrough: payload.passthrough,
+        upscaled: payload.upscaled,
         attempts: sent,
       };
     } catch (err) {

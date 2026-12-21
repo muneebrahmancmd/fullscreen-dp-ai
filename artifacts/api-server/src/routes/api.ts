@@ -279,7 +279,7 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
       sourceRatio: picture.sourceRatio, pages: picture.pages, animated: picture.pages > 1, hadAlpha: picture.hadAlpha,
       sourceKB: Math.round(sourceBytes / 1024), jpegKB: Math.round(picture.buf.length / 1024),
       passthrough: picture.passthrough, flatten: picture.flatten,
-    }, picture.passthrough ? "picture passed through unchanged (JPEG, no re-encode)" : "picture encoded once to JPEG q95 (first frame, alpha flattened to edge colour)");
+    }, picture.passthrough ? "picture passed through unchanged (JPEG, no re-encode)" : "picture encoded once to JPEG q100 (first frame, alpha flattened to edge colour)");
   } catch (err) {
     if (attemptId) inFlightAttempts.delete(attemptId);
     fs.unlink(file.path, () => {});

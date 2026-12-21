@@ -26,20 +26,20 @@ test("WebP 1080x2400 (9:20 poster) → JPEG 1080x2400, ratio exact, source forma
   assert.deepEqual([out.width, out.height], [1080, 2400]);
 });
 
-test("large WebP 3000x6667 (9:20, decoded from real bytes) → JPEG → picture plan keeps 9:20 → E1 renders 1080x2400", async () => {
+test("large WebP 3000x6667 (9:20, decoded from real bytes) → JPEG 2160x4800 → picture plan keeps 9:20 → E1 renders 2160x4800", async () => {
   const webp = await sharp({ create: { width: 3000, height: 6667, channels: 3, noise: { type: "gaussian", mean: 128, sigma: 40 } } })
     .webp({ quality: 80 }).toBuffer();
   const r = await normalizeToJpeg(webp);
   assert.equal(r.sourceFormat, "webp");
   assert.deepEqual([r.sourceWidth, r.sourceHeight], [3000, 6667]);
   const plan = await planPicture(r.buf);
-  // Scaled to 1080 wide, the picture is 1080x2400 exactly (3000/6667 scales to 2400.1 tall, so 9:20 holds).
+  // Scaled to 2160 wide, the picture is 2160x4800 (3000/6667 scales to 4800.2 tall, so 9:20 holds).
   // Planning then sees an exact 9:20 source: keep-exact, no fill at all.
-  assert.deepEqual([plan.sourceW, plan.sourceH], [1080, 2400]);
+  assert.deepEqual([plan.sourceW, plan.sourceH], [2160, 4800]);
   assert.equal(plan.mode, "keep-exact");
-  assert.equal(plan.targetRatio, 1080 / 2400);
-  const e1 = await renderVariant(r.buf, plan.sourceRatio, variantSequence(plan)[0]!);
-  assert.deepEqual([e1.width, e1.height], [1080, 2400], "E1 is the exact 9:20 1080 rung");
+  assert.equal(plan.targetRatio, 2160 / 4800);
+  const e1 = await renderVariant(r.buf, plan.sourceRatio, variantSequence()[0]!);
+  assert.deepEqual([e1.width, e1.height], [2160, 4800], "E1 is the exact 9:20 2160 rung");
   assert.equal(e1.fill, "none", "exact ratio: no fill, no bars");
 });
 
@@ -91,7 +91,7 @@ test("bytes decide the format: the same WebP with a .jpg name or no extension no
 
 // ── Quality chain: no double compression, exact ratio, alpha flattened onto the edge colour ──
 
-test("JPEG already sRGB, unrotated, opaque and at most 1080 px: passed through byte-for-byte (no re-encode)", async () => {
+test("JPEG already sRGB, unrotated, opaque and at most 2160 px wide: passed through byte-for-byte (no re-encode)", async () => {
   const src = await sharp({ create: { width: 1080, height: 2400, channels: 3, background: { r: 60, g: 120, b: 200 } } })
     .jpeg({ quality: 90 }).toBuffer();
   const r = await normalizeToJpeg(src);
@@ -100,14 +100,22 @@ test("JPEG already sRGB, unrotated, opaque and at most 1080 px: passed through b
   assert.equal(r.flatten, "none");
 });
 
-test("JPEG wider than 1080 px: encoded once to q95, scaled to 1080 wide, ratio kept", async () => {
+test("JPEG a 2160x4800 9:20 picture is passed through unchanged (top rung source, no re-encode)", async () => {
   const src = await sharp({ create: { width: 2160, height: 4800, channels: 3, background: { r: 60, g: 120, b: 200 } } })
+    .jpeg({ quality: 100 }).toBuffer();
+  const r = await normalizeToJpeg(src);
+  assert.equal(r.passthrough, true);
+  assert.ok(r.buf.equals(src));
+});
+
+test("JPEG wider than 2160 px: encoded once at q100, scaled to 2160 wide, ratio kept", async () => {
+  const src = await sharp({ create: { width: 3000, height: 6667, channels: 3, background: { r: 60, g: 120, b: 200 } } })
     .jpeg({ quality: 90 }).toBuffer();
   const r = await normalizeToJpeg(src);
   assert.equal(r.passthrough, false);
   const m = await sharp(r.buf).metadata();
-  assert.equal(m.width, 1080, "scaled to 1080 wide");
-  assert.equal(m.height, 2400, "2160x4800 is 9:20, so 1080x2400 exactly");
+  assert.equal(m.width, 2160, "scaled to 2160 wide");
+  assert.equal(m.height, 4800, "3000x6667 is 9:20 within rounding, so 2160x4800");
 });
 
 test("transparent PNG: alpha flattened onto the picture's edge colour (red), not white", async () => {
