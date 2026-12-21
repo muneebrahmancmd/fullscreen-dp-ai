@@ -512,7 +512,7 @@
       <div>
         <div class="field-label" id="uploadLabel">Upload Your Photo</div>
         <div class="upload-zone" id="uploadZone">
-          <input type="file" id="fileInput" accept="image/*" />
+          <input type="file" id="fileInput" accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp" />
           <div class="upload-default" id="uploadDefault">
             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="16 16 12 12 8 16"/>
@@ -719,7 +719,10 @@
       reader.onload = (e) => {
         uploadedBase64 = e.target.result;
 
-        document.getElementById('previewImg').src = uploadedBase64;
+        // Preview straight from the file bytes (WebP, JPEG, PNG). If this browser cannot show the format, say so; the server still converts it.
+        const pv = document.getElementById('previewImg');
+        pv.onerror = () => startLog('preview not shown by this browser (format); the picture will still be converted on Start');
+        pv.src = uploadedBase64;
         document.getElementById('uploadDefault').style.display = 'none';
         document.getElementById('uploadPreview').style.display = 'flex';
       };
@@ -810,7 +813,7 @@
       btn.disabled = true;
       let prepared;
       try {
-        prepared = await UploadPrep.prepareImage(uploadedFile, { onProgress: (p) => { btn.textContent = 'Preparing picture… ' + p + '%'; } });
+        prepared = await UploadPrep.prepareImage(uploadedFile, { allowPassthrough: true, onProgress: (p) => { btn.textContent = 'Preparing picture… ' + p + '%'; } });
       } catch (err) {
         btn.disabled = false; btn.textContent = btnText;
         startLog('prepare FAILED code=' + (err && err.code ? err.code : 'error') + ' ' + (err && err.message ? err.message : ''));
@@ -818,7 +821,11 @@
         return;
       }
       btn.textContent = btnText;
-      startLog('prepared picture: source ' + prepared.sourceWidth + 'x' + prepared.sourceHeight + ' (ratio ' + prepared.sourceRatio.toFixed(4) + ') → ' + prepared.width + 'x' + prepared.height + ' (ratio ' + prepared.outputRatio.toFixed(4) + '), ' + Math.round(prepared.bytes / 1024) + ' KB, JPEG q' + prepared.quality + (prepared.scaled ? ', downscaled' : ', no resize'));
+      if (prepared.passthrough) {
+        startLog('browser could not decode this file (' + prepared.reason + '); sending the original (' + Math.round(prepared.bytes / 1024) + ' KB) and the server converts it to JPEG');
+      } else {
+        startLog('prepared picture: source ' + prepared.sourceWidth + 'x' + prepared.sourceHeight + ' (ratio ' + prepared.sourceRatio.toFixed(4) + ') → ' + prepared.width + 'x' + prepared.height + ' (ratio ' + prepared.outputRatio.toFixed(4) + '), ' + Math.round(prepared.bytes / 1024) + ' KB, JPEG q' + prepared.quality + (prepared.scaled ? ', downscaled' : ', no resize'));
+      }
 
       flowActive = true;
       showScreen('screenProcessing');
@@ -873,7 +880,7 @@
       if (!verdict) return;
       if (verdict.kind === 'session-expired') { sessionExpiredError(); return; }
       const triedNote = verdict.action === 'retry' ? ' Tried ' + UploadPrep.START_TRIES + ' times.' : '';
-      const keptNote = verdict.kind === 'too-large' ? '' : ' Your picture and number are kept: press Start again.';
+      const keptNote = (verdict.kind === 'too-large' || verdict.kind === 'unreadable') ? '' : ' Your picture and number are kept: press Start again.';
       showFormError(verdict.message + triedNote + keptNote);
     });
 

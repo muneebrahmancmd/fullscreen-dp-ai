@@ -8,6 +8,7 @@ import { isAdminUser } from "../lib/admin.js";
 import { sendAccessStatusNotification } from "../lib/email.js";
 import { isDemoMode, DEMO_USER } from "../lib/demo.js";
 import { processWhatsApp, type PairMode } from "../lib/whatsapp.js";
+import { normalizeToJpeg, UnreadablePictureError } from "../lib/picture-input.js";
 import { normalizePhone } from "../lib/phone.js";
 import { logger } from "../lib/logger.js";
 import { MAX_UPLOAD_BYTES, START_ERRORS, isAcceptedAttempt, markAcceptedAttempt, multerErrorToStart } from "../lib/start-errors.js";
@@ -209,6 +210,8 @@ router.post("/verify-code", (req: Request, res: Response) => {
   res.json({ success: true });
 });
 
+const inFlightAttempts = new Set<string>();
+
 router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res: Response) => {
   const { phone, socketId, mode, dpType: dpTypeRaw, attemptId } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; attemptId?: string };
   const file = req.file;
@@ -256,6 +259,34 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
     normalizedPhone = parsed.phone;
   }
 
+  // Decode the real bytes (WebP, JPEG or PNG) and convert to JPEG before the picture plan.
+  // A second identical request while this one converts gets the duplicate answer, never a second flow.
+  if (attemptId && inFlightAttempts.has(attemptId)) {
+    fs.unlink(file.path, () => {});
+    logger.info({ attemptId }, "start duplicate attempt ignored (in progress)");
+    res.json({ success: true, mode: pairMode, duplicate: true });
+    return;
+  }
+  if (attemptId) inFlightAttempts.add(attemptId);
+  let sourceBytes: number;
+  try {
+    const raw = await fs.promises.readFile(file.path);
+    sourceBytes = raw.length;
+    const picture = await normalizeToJpeg(raw);
+    await fs.promises.writeFile(file.path, picture.buf);
+    logger.info({
+      attemptId, sourceFormat: picture.sourceFormat, sourceWidth: picture.sourceWidth, sourceHeight: picture.sourceHeight,
+      sourceRatio: picture.sourceRatio, pages: picture.pages, animated: picture.pages > 1, hadAlpha: picture.hadAlpha,
+      sourceKB: Math.round(sourceBytes / 1024), jpegKB: Math.round(picture.buf.length / 1024),
+    }, "picture normalized to JPEG (first frame, alpha flattened on white)");
+  } catch (err) {
+    if (attemptId) inFlightAttempts.delete(attemptId);
+    fs.unlink(file.path, () => {});
+    const reason = err instanceof UnreadablePictureError ? err.message : String((err as Error)?.message ?? err).slice(0, 160);
+    reject(400, START_ERRORS.unreadable(reason), file.size);
+    return;
+  }
+  if (attemptId) inFlightAttempts.delete(attemptId);
   markAcceptedAttempt(attemptId);
   logger.info({ bytes: file.size, mode: pairMode, attemptId }, "start accepted");
   res.json({ success: true, mode: pairMode });

@@ -12,6 +12,7 @@
   var MAX_WIDTH = 1080;
   var PAYLOAD_CAP_BYTES = 2 * 1024 * 1024;
   var SOURCE_LIMIT_BYTES = 40 * 1024 * 1024; // refuse to decode absurdly large files
+  var SERVER_LIMIT_BYTES = 10 * 1024 * 1024; // the server's picture limit: a file this small may be sent as-is
   var QUALITY_STEPS = [0.85, 0.75, 0.65, 0.55];
   var START_TRIES = 5;
   var BACKOFF_MS = [1000, 2000, 4000, 8000];
@@ -53,6 +54,9 @@
     if (f.code === "session-expired" || f.status === 401) {
       return { action: "stop", kind: "session-expired", message: "Session expired — log in again" };
     }
+    if (f.code === "unreadable-picture") {
+      return { action: "stop", kind: "unreadable", message: f.message || "This file could not be read as a picture. Use a JPEG, PNG or WebP picture." };
+    }
     if (f.status === 413 || f.code === "payload-too-large") {
       return { action: "stop", kind: "too-large", message: f.message || "The picture is too large. Choose a smaller picture." };
     }
@@ -66,18 +70,58 @@
     return { action: "stop", kind: "rejected", message: (f.message || "The server refused the request.") + " (HTTP " + f.status + (f.code ? ", " + f.code : "") + ")" };
   }
 
-  // Decode a picture file to a bitmap; honour EXIF orientation when the browser supports it.
+  // Magic bytes, not names. Returns "webp" | "jpeg" | "png" | "unknown".
+  function sniffFormat(head) {
+    var b = head;
+    if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return "webp";
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpeg";
+    if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "png";
+    return "unknown";
+  }
+
+  // A WebP declares its length in the RIFF header. A shorter file is cut off: Chrome still decodes it
+  // (filling the missing part), so this check is what catches it. head: first 12+ bytes; totalSize: file size.
+  function webpIsComplete(head, totalSize) {
+    if (sniffFormat(head) !== "webp") return true;
+    var riff = (head[4] | (head[5] << 8) | (head[6] << 16) | (head[7] << 24)) >>> 0;
+    return totalSize >= riff + 8;
+  }
+
+  // A file the browser cannot decode may still be sent unchanged when the server can convert it
+  // (the server decodes the real bytes with sharp: JPEG, PNG, WebP). Only decode failures qualify.
+  function canPassThrough(err, size) {
+    return !!err && err.code === "decode-failed" && size <= SERVER_LIMIT_BYTES;
+  }
+
+  // Decode by the bytes, never by name or MIME type. Order: createImageBitmap (with EXIF orientation),
+  // createImageBitmap without options, then an <img> element (older browsers). Returns a drawable source.
   async function decodeFile(file) {
-    if (typeof createImageBitmap !== "function") throw coded("decode-failed", "This browser cannot read the picture. Use a JPEG or PNG.");
-    try {
-      return await createImageBitmap(file, { imageOrientation: "from-image" });
-    } catch (e1) {
+    if (typeof createImageBitmap === "function") {
       try {
-        return await createImageBitmap(file);
-      } catch (e2) {
-        throw coded("decode-failed", "This file could not be read as a picture. Choose a JPEG or PNG.");
+        var bm = await createImageBitmap(file, { imageOrientation: "from-image" });
+        return { source: bm, width: bm.width, height: bm.height, close: function () { bm.close && bm.close(); } };
+      } catch (e1) {
+        try {
+          var bm2 = await createImageBitmap(file);
+          return { source: bm2, width: bm2.width, height: bm2.height, close: function () { bm2.close && bm2.close(); } };
+        } catch (e2) { /* fall through to <img> */ }
       }
     }
+    return new Promise(function (resolve, reject) {
+      if (typeof Image === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+        return reject(coded("decode-failed", "This browser cannot read the picture. Choose a JPEG, PNG or WebP file."));
+      }
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        resolve({ source: img, width: img.naturalWidth, height: img.naturalHeight, close: function () { URL.revokeObjectURL(url); } });
+      };
+      img.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(coded("decode-failed", "This file could not be read in the browser. Choose a JPEG, PNG or WebP picture."));
+      };
+      img.src = url;
+    });
   }
 
   // Browser only: downscale, encode JPEG under the payload cap. Reports progress 0..100.
@@ -87,8 +131,23 @@
       throw coded("source-too-large", "This file is too large to read (" + (file.size / 1048576).toFixed(1) + " MB). Choose a smaller picture.");
     }
     onProgress(5);
-    var bitmap = await decodeFile(file);
+    var headBytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    var bitmap;
+    try {
+      if (!webpIsComplete(headBytes, file.size)) {
+        throw coded("decode-failed", "This WebP file is incomplete (it is cut off). Export the picture again or choose another file.");
+      }
+      bitmap = await decodeFile(file);
+    } catch (err) {
+      if (opts && opts.allowPassthrough && canPassThrough(err, file.size)) {
+        // The browser could not decode it, but it is small enough for the server to convert: send it unchanged.
+        onProgress(100);
+        return { passthrough: true, blob: file, bytes: file.size, width: 0, height: 0, sourceWidth: 0, sourceHeight: 0, sourceRatio: 0, outputRatio: 0, scaled: false, quality: null, tries: [], reason: err.message };
+      }
+      throw err;
+    }
     var srcW = bitmap.width, srcH = bitmap.height;
+    if (!(srcW > 0 && srcH > 0)) throw coded("decode-failed", "This file could not be read as a picture. Choose a JPEG, PNG or WebP file.");
     var dims = targetDimensions(srcW, srcH, MAX_WIDTH);
     onProgress(20);
     var canvas = document.createElement("canvas");
@@ -99,8 +158,8 @@
     ctx.fillRect(0, 0, dims.width, dims.height);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(bitmap, 0, 0, dims.width, dims.height);
-    if (bitmap.close) bitmap.close();
+    ctx.drawImage(bitmap.source, 0, 0, dims.width, dims.height);
+    bitmap.close();
 
     var encode = function (q) {
       return new Promise(function (resolve, reject) {
@@ -122,6 +181,7 @@
     }
     onProgress(100);
     return {
+      passthrough: false,
       blob: enc.result.blob,
       width: dims.width,
       height: dims.height,
@@ -140,6 +200,10 @@
     MAX_WIDTH: MAX_WIDTH,
     PAYLOAD_CAP_BYTES: PAYLOAD_CAP_BYTES,
     SOURCE_LIMIT_BYTES: SOURCE_LIMIT_BYTES,
+    SERVER_LIMIT_BYTES: SERVER_LIMIT_BYTES,
+    canPassThrough: canPassThrough,
+    sniffFormat: sniffFormat,
+    webpIsComplete: webpIsComplete,
     QUALITY_STEPS: QUALITY_STEPS,
     START_TRIES: START_TRIES,
     targetDimensions: targetDimensions,
