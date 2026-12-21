@@ -9,7 +9,9 @@ import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
 import { planPicture } from "./picture-ratio.js";
-import { variantSequence, renderVariant, makePreview96, inBand, PICTURE_PACE_MS, MAX_PICTURE_ATTEMPTS } from "./picture-variants.js";
+import { variantSequence, renderVariant, pictureIq, PICTURE_PACE_MS, PICTURE_QUERY_TIMEOUT_MS, MAX_PICTURE_ATTEMPTS } from "./picture-variants.js";
+import { runPictureAttempts, type AttemptOutcome } from "./picture-attempts.js";
+import { Jimp } from "jimp";
 
 const socketGen = new WeakMap<LinkSocket, number>();
 const sockGen = (sock: LinkSocket): string => String(socketGen.get(sock) ?? "?");
@@ -406,69 +408,59 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     log("ready: setting profile picture", { jid: maskPhone(jid.split("@")[0]), imageBytes: o.image.length });
     emit("step", { index: 3, status: "done" });
 
-    // Picture attempts in ONE linked session: variant order is most-likely-first (see picture-variants.ts).
-    // Every attempt is logged (variant, input/output, ratio, preview, KB, format, accepted, reason).
-    // Paced ban-safe (PICTURE_PACE_MS between attempts), capped at MAX_PICTURE_ATTEMPTS. Stops on success,
-    // on rate-overlimit (back off, no retry inside the penalty) or when the connection has closed.
-    let lastErr: unknown = null;
-    let usedVariant: { width: number; height: number; buf: Buffer } | null = null;
+    // Picture attempts in ONE linked session (ladder and rules in picture-variants.ts / picture-attempts.ts).
+    // Each attempt emits progress (65 → 95) and a log line with toJidType, encoder, dims, KB, accepted, reason.
     let plan: Awaited<ReturnType<typeof planPicture>> | null = null;
+    let planErr: unknown = null;
     try {
       plan = await planPicture(o.image);
     } catch (err) {
-      lastErr = err;
+      planErr = err;
     }
-    const variants = plan ? variantSequence(plan) : [];
-    log("picture variants planned", { count: variants.length, cap: MAX_PICTURE_ATTEMPTS, pacingMs: PICTURE_PACE_MS, order: variants.map((x) => x.name) });
-    for (let i = 0; i < variants.length; i++) {
-      const v = variants[i]!;
-      if (i > 0) await sleep(PICTURE_PACE_MS);
-      const rendered = await renderVariant(o.image, plan!, v);
-      const previewTile = v.preview ? await makePreview96(o.image).catch(() => undefined) : undefined;
-      const base = {
-        attempt: i + 1,
-        of: variants.length,
-        variant: v.name,
-        input: `${plan!.sourceW}x${plan!.sourceH}`,
-        inputRatio: Number(plan!.sourceRatio.toFixed(4)),
-        mode: plan!.mode,
-        output: `${rendered.width}x${rendered.height}`,
-        outputRatio: Number(rendered.ratio.toFixed(4)),
-        outputInBand: inBand(rendered.ratio),
-        fill: rendered.fill,
-        KB: Math.round(rendered.buf.length / 1024),
-        format: `jpeg ${rendered.progressive ? "progressive" : "baseline"} q${rendered.quality} 4:2:0 srgb metadata-stripped`,
-        nodes: previewTile ? "picture(image)+picture(preview)" : "picture(image)",
-        previewDims: previewTile ? `${previewTile.width}x${previewTile.height}` : "none",
-        previewKB: previewTile ? Math.round(previewTile.buf.length / 1024) : 0,
-      };
-      try {
-        if (!sock.query) throw new Error("socket has no query function");
-        const content = [
-          { tag: "picture", attrs: { type: "image" }, content: rendered.buf },
-          ...(previewTile ? [{ tag: "picture", attrs: { type: "preview" }, content: previewTile.buf }] : []),
-        ];
-        await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content });
-        log("picture attempt", { ...base, accepted: true });
-        lastErr = null;
-        usedVariant = { width: rendered.width, height: rendered.height, buf: rendered.buf };
-        break;
-      } catch (err) {
-        const reason = String(err instanceof Error ? err.message : err).slice(0, 160);
-        log("picture attempt", { ...base, accepted: false, reason });
-        lastErr = err;
-        if (/rate-overlimit/i.test(reason)) { log("rate-overlimit: picture attempts stopped (no retry inside the penalty)"); break; }
-        if (/connection closed/i.test(reason)) break;
-      }
-    }
-    if (!usedVariant && !lastErr) lastErr = new Error("no picture size was accepted");
-    if (lastErr) { log("profile picture set failed; auto-unlinking device anyway"); await unlink(sock, "profile_failed");
-      throw new WaFlowError("profile_failed", String(lastErr instanceof Error ? lastErr.message : lastErr).slice(0, 160));
+    const variants = plan ? variantSequence() : [];
+    const lidJid = (sock.authState.creds.me as { lid?: string } | undefined)?.lid;
+    log("picture variants planned", {
+      count: variants.length,
+      cap: MAX_PICTURE_ATTEMPTS,
+      pacingMs: PICTURE_PACE_MS,
+      queryTimeoutMs: PICTURE_QUERY_TIMEOUT_MS,
+      lidAvailable: Boolean(lidJid),
+      order: variants.map((x) => x.name),
+    });
+    const outcome: AttemptOutcome = plan
+      ? await runPictureAttempts({
+        variants,
+        lidJid,
+        jimpAvailable: typeof Jimp === "function",
+        render: async (v) => {
+          if (v.kind === "native") {
+            // Baileys' own path: generateProfilePicture crops to 640x640 (cover), quality 50.
+            return { buf: o.image, width: 640, height: 640, encoder: "baileys-sharp", fill: "baileys-cover" };
+          }
+          const r = await renderVariant(o.image, plan!.sourceRatio, v);
+          return { buf: r.buf, width: r.width, height: r.height, encoder: r.encoder, fill: r.fill };
+        },
+        send: async (v, payload, target) => {
+          if (!sock.query) throw new Error("socket has no query function");
+          if (v.kind === "native") {
+            await sock.updateProfilePicture(jid, payload.buf);
+            return;
+          }
+          await sock.query(pictureIq(payload.buf, target));
+        },
+        emit: (event, payload) => emit(event, payload),
+        log: (msg, extra) => log(msg, extra),
+        sleep,
+        isClosed: () => terminating || activeSock !== sock,
+      })
+      : { ok: false, reason: String(planErr instanceof Error ? planErr.message : planErr ?? "picture could not be planned").slice(0, 160), attempts: 0, stopped: "exhausted" };
+    if (!outcome.ok) {
+      log("profile picture set failed; auto-unlinking device anyway", { attempts: outcome.attempts, stopped: outcome.stopped });
+      await unlink(sock, "profile_failed");
+      throw new WaFlowError("profile_failed", outcome.reason.slice(0, 160));
     }
     emit("step", { index: 4, status: "done" });
-    const picked = usedVariant as { width: number; height: number; buf: Buffer } | null;
-    if (!picked) throw new WaFlowError("profile_failed", "no picture size was accepted");
-    log("profile picture set", { width: picked.width, height: picked.height, bytes: picked.buf.length });
+    log("profile picture set", { variant: outcome.variant, width: outcome.width, height: outcome.height, attempts: outcome.attempts, accepted: true });
 
     try {
       await withTimeout(sock.sendMessage(jid, {

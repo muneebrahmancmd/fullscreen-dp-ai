@@ -24,6 +24,7 @@
     "drizzle-orm": "catalog:",
     "express": "^5.2.1",
     "express-session": "^1.19.0",
+    "jimp": "^1.7.0",
     "lowdb": "1.0.0",
     "multer": "^2.3.0",
     "nodemailer": "^10.0.6",

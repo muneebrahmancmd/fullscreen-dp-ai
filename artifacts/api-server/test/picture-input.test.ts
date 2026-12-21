@@ -36,8 +36,9 @@ test("large WebP 3000x6667 (9:20, decoded from real bytes) → JPEG → picture 
   // 3000/6667 = 0.44990, a hair narrower than 9:20 (0.45): the band rule fills left/right to 9:20 (edge copy, no crop).
   assert.equal(plan.mode, "extend-horizontal");
   assert.equal(plan.targetRatio, 9 / 20);
-  const a1 = await renderVariant(r.buf, plan, variantSequence(plan)[0]!);
-  assert.deepEqual([a1.width, a1.height], [1080, 2400]);
+  const d1 = await renderVariant(r.buf, plan.sourceRatio, variantSequence()[0]!);
+  assert.deepEqual([d1.width, d1.height], [405, 720]);
+  assert.equal(d1.fill, "extend-lr", "the 9:16 canvas is wider than the 0.4499 source: edge-copy left/right, no crop");
 });
 
 test("animated WebP (3 frames): first frame only, still picture, dimensions of frame 1", async () => {
