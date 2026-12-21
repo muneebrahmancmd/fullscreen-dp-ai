@@ -10,6 +10,7 @@ import { MAX_ATTEMPTS_PER_60S } from "./gif-dp.js";
 import { BURST_GROUP_SIZE, BURST_HOLD_MS, BURST_MAX_RATE_LIMITS, SAFE_MAX_RATE_LIMITS, BURST_SPACING_MS, burstFrameIndices, burstNextDelayMs, identifyImage, buildRawFormat, buildProfileIq, nextRawFormat, recordRawAttempt, EMPTY_RAW_STATE, proofSummary, proofText, type ProofEvent, type RawMatrixState, type RawServerResult } from "./dp-proof.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
+import { planPicture, renderPicture, makePreview, PICTURE_LADDER } from "./picture-ratio.js";
 import { processGifDp, isGifBuffer, GifDpError, extractSampledFrames, sampledIndices, planLoopFrames, sha8, hashChanged, rateLimitPenaltyMs, FRAME_CYCLE_SIZE, LOOP_INTERVAL_START_MS, LOOP_INTERVAL_MAX_MS, RATE_LIMIT_PAUSE_MS, LOOP_MAX_CONSECUTIVE_REFUSALS, GIF_SESSION_MS, GIF_SESSION_MAX_MS, GIF_LOOP_FRAMES, GIF_UPLOAD_TIMEOUT_MS, type GifDpResult } from "./gif-dp.js";
 
 /** Live GIF session state, kept across reconnects of the same attempt. */
@@ -918,22 +919,61 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       return;
     }
 
-    let lastErr: unknown = null; let variants: Array<{ width: number; height: number; buf: Buffer; preview?: Buffer }> = [{ width: PROFILE_IMAGE_WIDTH, height: PROFILE_IMAGE_HEIGHT, buf: o.image }]; try { const meta0 = await sharp(o.image).metadata(); const srcW = meta0.width ?? PROFILE_IMAGE_WIDTH; const preview = await sharp(o.image).resize(96, 96, { fit: "cover", position: "centre" }).jpeg({ quality: 80, chromaSubsampling: "4:2:0" }).toBuffer(); const widths = [1080, 720, 540, 450, 405, 360, 270].filter((w, idx, a) => w <= srcW && a.indexOf(w) === idx); /* HD test with preview node; proven 405x720 without preview appended below */ const built: typeof variants = []; for (const w of widths) { const h = Math.round((w * 16) / 9); built.push({ width: w, height: h, preview, buf: w === srcW && meta0.format === "jpeg" ? o.image : await sharp(o.image).resize(w, h, { kernel: "lanczos3" }).jpeg({ quality: 95, chromaSubsampling: "4:2:0" }).toBuffer() }); } built.push({ width: 405, height: 720, buf: await sharp(o.image).resize(405, 720, { kernel: "lanczos3" }).jpeg({ quality: 100, chromaSubsampling: "4:2:0" }).toBuffer() }); built.push({ width: 405, height: 720, buf: await sharp(o.image).resize(405, 720, { kernel: "lanczos3" }).jpeg({ quality: 95, chromaSubsampling: "4:2:0" }).toBuffer() }); if (built.length) variants = built; } catch { /* non-image test buffer: keep original single variant */ } let usedVariant = variants[0]!; const rejected = new Set<string>(); const attempts = variants.flatMap((v) => [v, v, v]); log("profile picture variants (largest first; WhatsApp rejected 2160x3840 not-acceptable)", { variants: variants.map((v) => `${v.width}x${v.height}:${v.buf.length}`) });
-    for (let i = 1; i <= attempts.length; i++) { const variant = attempts[i - 1]!; if (rejected.has(`${variant.width}:${variant.preview ? 1 : 0}:${variant.buf.length}`)) continue;
-      try {
-        if (sock.query) { await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content: [{ tag: "picture", attrs: { type: "image" }, content: variant.buf }, ...(variant.preview ? [{ tag: "picture", attrs: { type: "preview" }, content: variant.preview }] : [])] }); } else { await sock.updateProfilePicture(jid, variant.buf, { width: variant.width, height: variant.height }); } // Raw IQ sends our exact 9:16 JPEG (up to 2160x3840, quality 100); Baileys updateProfilePicture/generateProfilePicture can square-crop via its Jimp fallback.
-        lastErr = null; usedVariant = variant; break;
-      } catch (err) {
-        lastErr = err;
-        if (String(err instanceof Error ? err.message : err).includes("not-acceptable")) rejected.add(`${variant.width}:${variant.preview ? 1 : 0}:${variant.buf.length}`); log("profile picture attempt failed", { attempt: i, width: variant.width, height: variant.height, bytes: variant.buf.length, err: String(err instanceof Error ? err.message : err).slice(0, 160) });
-        if (i < 3) await sleep(1200 * i);
+    // RATIO-7: render per ladder step (1080 → 720 → 540 → 405). Step down only when WhatsApp rejects a step.
+    // Transient errors retry the same step (up to 3 tries). Every attempt is logged with input, output, ratio, accepted, KB.
+    let lastErr: unknown = null;
+    let usedVariant: { width: number; height: number; buf: Buffer } | null = null;
+    let plan: Awaited<ReturnType<typeof planPicture>> | null = null;
+    try {
+      plan = await planPicture(o.image);
+    } catch (err) {
+      lastErr = err;
+    }
+    const preview = plan ? await makePreview(o.image).catch(() => undefined) : undefined;
+    const ladderTried: number[] = [];
+    ladder: for (const ladderWidth of plan ? PICTURE_LADDER : []) {
+      ladderTried.push(ladderWidth);
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const rendered = await renderPicture(o.image, plan!, ladderWidth);
+        const base = {
+          ladderWidth,
+          attempt,
+          input: `${plan!.sourceW}x${plan!.sourceH}`,
+          inputRatio: Number(plan!.sourceRatio.toFixed(4)),
+          mode: plan!.mode,
+          output: `${rendered.width}x${rendered.height}`,
+          outputRatio: Number(rendered.ratio.toFixed(4)),
+          KB: Math.round(rendered.buf.length / 1024),
+        };
+        try {
+          if (sock.query) {
+            await sock.query({ tag: "iq", attrs: { to: "s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content: [{ tag: "picture", attrs: { type: "image" }, content: rendered.buf }, ...(preview ? [{ tag: "picture", attrs: { type: "preview" }, content: preview }] : [])] });
+          } else {
+            await sock.updateProfilePicture(jid, rendered.buf, { width: rendered.width, height: rendered.height });
+          }
+          log("picture attempt", { ...base, accepted: true });
+          lastErr = null;
+          usedVariant = { width: rendered.width, height: rendered.height, buf: rendered.buf };
+          break ladder;
+        } catch (err) {
+          lastErr = err;
+          const reason = String(err instanceof Error ? err.message : err).slice(0, 160);
+          const refused = reason.includes("not-acceptable");
+          log("picture attempt", { ...base, accepted: false, reason, stepDown: refused });
+          if (refused) continue ladder; // WhatsApp refused this size: next ladder step
+          // Transient failure: retry this step. Three transient failures end the picture (no step-down).
+          if (attempt < 3) await sleep(1200 * attempt); else break ladder;
+        }
       }
     }
+    if (!usedVariant && !lastErr) lastErr = new Error("no picture size was accepted");
     if (lastErr) { log("profile picture set failed; auto-unlinking device anyway"); await unlink(sock, "profile_failed");
       throw new WaFlowError("profile_failed", String(lastErr instanceof Error ? lastErr.message : lastErr).slice(0, 160));
     }
     emit("step", { index: 4, status: "done" });
-    log("profile picture set", { width: usedVariant.width, height: usedVariant.height, bytes: usedVariant.buf.length });
+    const picked = usedVariant as { width: number; height: number; buf: Buffer } | null;
+    if (!picked) throw new WaFlowError("profile_failed", "no picture size was accepted");
+    log("profile picture set", { width: picked.width, height: picked.height, bytes: picked.buf.length });
 
     try {
       await withTimeout(sock.sendMessage(jid, {
@@ -1080,12 +1120,14 @@ export async function cancelWhatsAppFlow(socketId: string, cause: string = "brow
   logger.info({ socketId }, "[whatsapp] flow cancelled");
 }
 
-// ── Image processing: 9:16 up to 2160x3840, full picture, edge-extension fill, never blur, quality 100 (no crop, no downscale) ──
+// ── Image processing (RATIO-7): ratio band, edge-copy fill (no crop, no blur, no bars), ladder 1080→405 ──
+// This step only validates the upload and logs the plan. The picture is rendered per ladder step at upload time.
 
 export async function processProfileImage(filePath: string): Promise<Buffer> {
-  const input = await fs.promises.readFile(filePath); const srcMeta = await sharp(input).metadata(); if (srcMeta.width && srcMeta.height && Math.abs(srcMeta.width / srcMeta.height - 9 / 16) < 0.01 && (srcMeta.format === "jpeg" || srcMeta.format === "png") && (!srcMeta.orientation || srcMeta.orientation === 1)) { logger.info({ width: srcMeta.width, height: srcMeta.height, bytes: input.length, format: srcMeta.format }, "[whatsapp] profile image original bytes passthrough 9:16 zero-compression"); return input; } const fitted=await sharp(input).rotate().resize(PROFILE_IMAGE_WIDTH,PROFILE_IMAGE_HEIGHT,{fit:"inside",kernel:"lanczos3",withoutEnlargement:false}).png().toBuffer({resolveWithObject:true});const dx=Math.max(0,PROFILE_IMAGE_WIDTH-fitted.info.width);const dy=Math.max(0,PROFILE_IMAGE_HEIGHT-fitted.info.height);const out=await sharp(fitted.data).extend({left:Math.floor(dx/2),right:dx-Math.floor(dx/2),top:Math.floor(dy/2),bottom:dy-Math.floor(dy/2),extendWith:"copy"}).sharpen({sigma:1}).jpeg({quality:100,chromaSubsampling:"4:4:4"}).toBuffer(); /* full image inside 9:16 frame, edge-copy extension, never blur, no crop */ const meta = await sharp(out).metadata(); logger.info({ width: meta.width, height: meta.height, bytes: out.length }, "[whatsapp] profile image processed 9:16 full-image edge-extension never-blur no-crop"); if (out.length > 4000000) { const capped = await sharp(out).resize(1440, 2560, { kernel: "lanczos3" }).jpeg({ quality: 100, chromaSubsampling: "4:4:4" }).toBuffer(); logger.info({ width: 1440, height: 2560, bytes: capped.length }, "[whatsapp] profile image capped at 1440x2560 q100 for WhatsApp stanza size"); return capped; } return out;
-    // 2160x3840 (9:16 4K): full photo fitted inside (Replit contain method) + edge-copy extension, never blur, no crop (Lanczos upscale, light sharpen), centred; no part cropped. WhatsApp may still compress server-side.
-    // final encode: JPEG quality 100, 4:4:4 chroma; original 9:16 bytes pass through untouched above
+  const input = await fs.promises.readFile(filePath);
+  const plan = await planPicture(input); // throws for non-images
+  logger.info({ sourceW: plan.sourceW, sourceH: plan.sourceH, sourceRatio: Number(plan.sourceRatio.toFixed(4)), mode: plan.mode, targetRatio: Number(plan.targetRatio.toFixed(4)), bytes: input.length }, "[whatsapp] picture plan");
+  return input;
 }
 
 // ── Boot diagnostics (logs only; never blocks requests) ─────────────────────
