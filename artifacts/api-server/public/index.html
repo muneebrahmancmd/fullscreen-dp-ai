@@ -465,22 +465,6 @@
     .form-error { display:none; color:#ff7b7b; font-size:13px; line-height:1.45; }
     .countdown { font-size:12px; opacity:.75; margin-top:6px; }
     .qr-img { width:230px; height:230px; background:#fff; border-radius:12px; padding:8px; image-rendering:pixelated; }
-    .gif-info { font-size:13px; color:#555; margin-top:6px; text-align:center; }
-    .gif-options { position:relative; z-index:5; margin:10px 0 4px; padding:10px 12px; border-radius:10px; background:#f8fafc; border:1px solid #cbd5e1; font-size:13px; color:#1f2937; text-align:left; }
-    .gif-options label { display:block; margin:6px 0; cursor:pointer; }
-    .gif-opt-title { font-weight:700; margin:0 0 4px; color:#0f172a; }
-    .gif-burst-warn { margin:6px 0; padding:8px 10px; border-radius:8px; background:#fff7ed; border:1px solid #fb923c; color:#7c2d12; font-weight:600; }
-    .proof-box { margin:10px 0 0; text-align:center; }
-    .proof-btn { padding:10px 16px; border-radius:10px; border:1px solid #25d366; background:#fff; color:#06210f; font-weight:700; cursor:pointer; }
-    .proof-status { display:block; font-size:12px; color:#1f2937; margin-top:6px; }
-    .gif-session { display:none; margin:14px 0; padding:14px; border-radius:12px; background:#f0fdf4; border:1px solid #25d366; text-align:center; color:#06210f; }
-    .gif-session-title { font-weight:700; margin:0 0 6px; color:#06210f; }
-    .gif-session-meta { font-size:13px; color:#1f2937; margin:4px 0; }
-    .gif-session-guide { font-size:13px; color:#06210f; margin:6px 0 2px; }
-    .gif-next { font-size:15px; font-weight:700; color:#06210f; margin:2px 0 6px; }
-    .gif-countdown { font-size:28px; font-weight:800; font-variant-numeric:tabular-nums; margin:6px 0; color:#06210f; }
-    .gif-stop-btn { margin-top:6px; padding:10px 18px; border:0; border-radius:10px; background:#d93025; color:#fff; font-weight:700; cursor:pointer; }
-    .gif-stop-btn:disabled { opacity:.5; cursor:default; }
     .retry-btn { margin-top:14px; padding:10px 18px; border:0; border-radius:10px; background:#25d366; color:#06210f; font-weight:700; cursor:pointer; }
   </style>
 </head>
@@ -525,10 +509,6 @@
           autocomplete="tel"
         />
       </div>
-      <div class="mode-tabs" role="tablist" aria-label="DP type" style="margin-bottom:14px">
-        <button type="button" class="dp-tab active" role="tab" id="dpTabPicture" data-dp="picture" aria-selected="true">Picture</button>
-        <button type="button" class="dp-tab" role="tab" id="dpTabGif" data-dp="gif" aria-selected="false">GIF (animated)</button>
-      </div>
       <div>
         <div class="field-label" id="uploadLabel">Upload Your Photo</div>
         <div class="upload-zone" id="uploadZone">
@@ -544,16 +524,6 @@
           <div class="upload-preview" id="uploadPreview">
             <img id="previewImg" src="" alt="preview" />
             <span>image selected ✓</span>
-          </div>
-          <div class="gif-info" id="gifInfo" style="display:none"></div>
-          <div class="gif-options" id="gifOptions" style="display:none">
-            <p class="gif-opt-title">Pacing</p>
-            <label><input type="radio" name="pacing" value="safe" checked> <strong>Ban-safe (recommended for main account)</strong>: one change about every 15 seconds, stops early if WhatsApp limits it repeatedly</label>
-            <label><input type="radio" name="pacing" value="burst"> Burst: 4 changes about 3 seconds apart, then a pause of about 75 seconds. <em>Higher limit/ban risk — test account only, not main account</em></label>
-            <p class="gif-burst-warn" id="burstWarn" style="display:none">Higher limit/ban risk — test account only, not main account. Burst falls back to Ban-safe on the first WhatsApp limit and stops on the second.</p>
-            <p class="gif-burst-warn" id="ban-note" style="font-weight:500">No method is 100% ban-proof with unofficial linking. The safest option is Ban-safe mode, a short session, and stopping if WhatsApp warns you. Do not promise zero risk.</p>
-            <label><input type="checkbox" id="rawExp"> Experiment: raw animated formats — <em>test account only</em>, off by default</label>
-            <p class="gif-burst-warn" id="rawWarn" style="display:none">Raw-format experiment: test account only. It sends formats WhatsApp may refuse, so it is off by default.</p>
           </div>
         </div>
       </div>
@@ -573,14 +543,6 @@
       <div class="progress-bar-fill" id="progressFill"></div>
     </div>
 
-    <div class="gif-session" id="gifSession" role="status" aria-live="polite">
-      <p class="gif-session-title">GIF is animating live on your profile — keep this page open</p>
-      <p class="gif-session-guide">WhatsApp changes your picture about every 15 seconds while it allows it. Check your profile from another phone. The animation stops when you press Stop or the session ends, and your picture then rests on the last frame.</p>
-      <div class="gif-countdown" id="gifCountdown">--:--</div>
-      <div class="gif-next" id="gifNext"></div>
-      <p class="gif-session-meta" id="gifSessionMeta"></p>
-      <button type="button" class="gif-stop-btn" id="gifStopBtn">Stop</button>
-    </div>
 
     <div class="steps-list" id="stepsList">
       <div class="step-item" id="step-0">
@@ -635,12 +597,7 @@
     <div class="success-circle">✓</div>
     <h2 class="success-title">Profile Updated</h2>
     <p class="success-sub">Your fullscreen DP is now live on WhatsApp</p>
-    <p class="success-sub" id="gifNote" style="display:none"></p>
     <pre id="startLog" style="display:none;white-space:pre-wrap;font-size:11px;opacity:.85;margin:8px 0"></pre>
-    <div class="proof-box" id="proofBox" style="display:none">
-      <button type="button" class="proof-btn" id="copyProofBtn">Copy proof log</button>
-      <span class="proof-status" id="proofStatus">Copy this and send it back. It has the timestamps, each attempt, the viewer checks and the Baileys version.</span>
-    </div>
     <img class="success-img" id="successImg" src="" alt="Your DP" />
     <div class="share-card">
       <div class="share-title">Made with Fullscreen DP AI</div>
@@ -665,92 +622,10 @@
     let currentPct = 0;
     let previewObjectUrl = null;
     let sessionEndsAt = 0;
-    let sessionTicker = null;
-    let sessionNextAt = 0;
-    let sessionLimited = false;
-    let sessionViewer = { changed: 0, same: 0 };
-
-    // Minimal GIF reader for the preview only: frame count and total duration from the header blocks.
-    function parseGifInfo(dataUrl) {
-      try {
-        const b64 = String(dataUrl).split(',')[1] || '';
-        const bin = atob(b64);
-        const u = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-        if (u[0] !== 0x47 || u[1] !== 0x49 || u[2] !== 0x46) return null;   // "GIF"
-        let p = 13;
-        const flags = u[10];
-        if (flags & 0x80) p += 3 * (2 << (flags & 7));
-        let frames = 0, durationMs = 0;
-        const skipSubBlocks = () => { while (p < u.length) { const n = u[p++]; if (n === 0) break; p += n; } };
-        while (p < u.length) {
-          const b = u[p++];
-          if (b === 0x21) {                       // extension
-            const label = u[p++];
-            if (label === 0xF9) {                 // graphic control: delay in 1/100 s
-              const d = u[p + 2] | (u[p + 3] << 8);
-              durationMs += (d ? d * 10 : 100);
-            }
-            skipSubBlocks();
-          } else if (b === 0x2C) {                // image frame
-            frames++;
-            const f = u[p + 8];
-            p += 9;
-            if (f & 0x80) p += 3 * (2 << (f & 7));
-            p++;                                  // LZW minimum code size
-            skipSubBlocks();
-          } else if (b === 0x3B) {
-            break;                                // trailer
-          } else {
-            return null;
-          }
-        }
-        return frames > 0 ? { frames, durationMs } : null;
-      } catch { return null; }
-    }
-
-    // Live GIF session: countdown from the server's end time; Stop ends the loop, then the device is unlinked.
-    function showGifSession(p) {
-      const box = document.getElementById('gifSession');
-      box.style.display = 'block';
-      if (p && p.burst) document.querySelector('.gif-session-guide').textContent = 'Burst mode: about 3 s between changes, 4 changes, then a pause of about 75 s. Keep this page open and check from another phone.';
-      document.getElementById('gifStopBtn').disabled = false;
-      document.getElementById('gifStopBtn').textContent = 'Stop';
-      if (typeof p.endsAt === 'number') sessionEndsAt = p.endsAt;
-      if (typeof p.nextAt === 'number') sessionNextAt = p.nextAt;
-      sessionLimited = p.limited === true;
-      if (typeof p.viewerChanged === 'number') sessionViewer = { changed: p.viewerChanged, same: p.viewerSame || 0 };
-      const meta = p.state === 'reconnecting'
-        ? 'Connection dropped and reconnecting: resuming on frame ' + p.frame + ' of ' + p.framesPerLoop + ' (the session countdown keeps running).'
-        : 'Frame ' + ((p.frame) || '–') + ' of ' + p.framesPerLoop + (p.loop ? ' (loop ' + p.loop + ')' : '') + ' · ' + p.framesAccepted + ' frame changes set · viewer check: ' + sessionViewer.changed + ' showed a new picture';
-      document.getElementById('gifSessionMeta').textContent = meta;
-      if (!sessionTicker) sessionTicker = setInterval(tickSession, 250);
-      tickSession();
-    }
-    function tickSession() {
-      const left = Math.max(0, sessionEndsAt - Date.now());
-      const s = Math.ceil(left / 1000);
-      document.getElementById('gifCountdown').textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-      const next = Math.max(0, Math.ceil((sessionNextAt - Date.now()) / 1000));
-      document.getElementById('gifNext').textContent = sessionNextAt
-        ? (sessionLimited ? 'WhatsApp is limiting picture changes: holding this frame, next try in ' + next + ' s' : 'Next frame in ' + next + ' s')
-        : '';
-    }
-    function hideGifSession() {
-      document.getElementById('gifSession').style.display = 'none';
-      if (sessionTicker) { clearInterval(sessionTicker); sessionTicker = null; }
-    }
-    document.getElementById('gifStopBtn').addEventListener('click', () => {
-      const btn = document.getElementById('gifStopBtn');
-      btn.disabled = true;
-      btn.textContent = 'Stopping…';
-      document.getElementById('gifSessionMeta').textContent = 'Stopping the animation and unlinking this device…';
-      socket.emit('gif-stop');
-    });
     let targetPct = 0;
+    const dpType = 'picture'; // picture only: GIF support was removed
     let rafId = null;
     let connectMode = 'qr';          // 'qr' | 'pairing'
-    let dpType = 'picture';          // 'picture' (default, unchanged) | 'gif' (animated 3-4 s)
     let countdownTimer = null;
     let flowActive = false;
 
@@ -826,31 +701,6 @@
       btn.addEventListener('click', () => setConnectMode(btn.dataset.mode));
     });
 
-    // DP type (Picture | GIF). Picture is the default flow; GIF sends an animated .gif to the GIF pipeline.
-    function setDpType(t) {
-      dpType = t === 'gif' ? 'gif' : 'picture';
-      document.querySelectorAll('.dp-tab').forEach(btn => {
-        const active = btn.dataset.dp === dpType;
-        btn.classList.toggle('active', active);
-        btn.setAttribute('aria-selected', active ? 'true' : 'false');
-      });
-      document.getElementById('gifOptions').style.display = dpType === 'gif' ? '' : 'none';
-      const input = document.getElementById('fileInput');
-      input.setAttribute('accept', dpType === 'gif' ? 'image/gif' : 'image/*');
-      document.getElementById('uploadLabel').textContent = dpType === 'gif' ? 'Upload Your Animated GIF (3-4 seconds)' : 'Upload Your Photo';
-      document.getElementById('uploadDefault').querySelector('span').textContent = dpType === 'gif' ? 'tap to choose a GIF' : 'tap to choose image';
-      // Switching type clears the current choice so the wrong kind of file is never sent.
-      uploadedFile = null;
-      uploadedBase64 = '';
-      input.value = '';
-      document.getElementById('uploadPreview').style.display = 'none';
-      document.getElementById('uploadDefault').style.display = '';
-      hideFormError();
-    }
-    document.querySelectorAll('.dp-tab').forEach(btn => {
-      btn.addEventListener('click', () => setDpType(btn.dataset.dp));
-    });
-
     // File input
     document.getElementById('fileInput').addEventListener('change', function() {
       const file = this.files[0];
@@ -858,7 +708,7 @@
       if (file.size > MAX_UPLOAD_BYTES) {
         uploadedFile = null;
         this.value = '';
-        showFormError('File too large: ' + (file.size / 1048576).toFixed(1) + ' MB. The limit is ' + (MAX_UPLOAD_BYTES / 1048576) + ' MB. Choose a smaller image or a GIF with fewer frames.');
+        showFormError('File too large: ' + (file.size / 1048576).toFixed(1) + ' MB. The limit is ' + (MAX_UPLOAD_BYTES / 1048576) + ' MB. Choose a smaller picture.');
         startLog('size-check REJECTED bytes=' + file.size + ' limit=' + MAX_UPLOAD_BYTES);
         return;
       }
@@ -867,22 +717,8 @@
       const reader = new FileReader();
       reader.onload = (e) => {
         uploadedBase64 = e.target.result;
-        const info = document.getElementById('gifInfo');
-        if (dpType === 'gif') {
-          if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-          previewObjectUrl = URL.createObjectURL(file);
-          document.getElementById('previewImg').src = previewObjectUrl;
-          const parsed = parseGifInfo(e.target.result);
-          if (parsed) {
-            info.textContent = parsed.frames + ' frames · ' + (parsed.durationMs / 1000).toFixed(1) + ' s (animates in this preview)';
-          } else {
-            info.textContent = 'Could not read the GIF frames. The server will check the file.';
-          }
-          info.style.display = 'block';
-        } else {
-          document.getElementById('previewImg').src = uploadedBase64;
-          info.style.display = 'none';
-        }
+
+        document.getElementById('previewImg').src = uploadedBase64;
         document.getElementById('uploadDefault').style.display = 'none';
         document.getElementById('uploadPreview').style.display = 'flex';
       };
@@ -938,7 +774,7 @@
     function sessionExpiredError() {
       const el = document.getElementById('formError');
       el.innerHTML = '';
-      el.appendChild(document.createTextNode('Session expired — log in again. Your GIF selection is kept: '));
+      el.appendChild(document.createTextNode('Session expired — log in again. Your picture selection is kept: '));
       const a = document.createElement('a');
       a.href = '/login.html'; a.textContent = 'Log in'; a.style.color = 'inherit'; a.style.textDecoration = 'underline';
       el.appendChild(a);
@@ -953,18 +789,15 @@
         if (problem) { showFormError(problem); return; }
       }
       if (!uploadedFile) { showFormError('Please select an image first.'); return; }
+      startLog('start pressed type=picture mode=' + connectMode + ' bytes=' + uploadedFile.size);
       if (uploadedFile.size > MAX_UPLOAD_BYTES) { showFormError('File too large: ' + (uploadedFile.size / 1048576).toFixed(1) + ' MB. The limit is 10 MB.'); return; }
-      if (dpType === 'gif' && uploadedFile.type !== 'image/gif') { showFormError('GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture.'); return; }
-      const pacingNow = document.querySelector('input[name="pacing"]:checked')?.value || 'safe';
-      if (dpType === 'gif' && pacingNow === 'burst' && !burstConfirmed) { showFormError('Burst needs confirmation: higher limit/ban risk — test account only, not main account. Choose Ban-safe, or select Burst again and confirm.'); return; }
 
-      startLog('start pressed type=' + dpType + ' mode=' + connectMode + ' pacing=' + (document.querySelector('input[name="pacing"]:checked')?.value || 'safe') + ' raw=' + (document.getElementById('rawExp').checked ? 1 : 0) + ' bytes=' + uploadedFile.size);
       if (!socketId) {
         startLog('waiting for socket (max 5 s)');
         await waitForSocketId(5000);
         if (!socketId) {
           startLog('socket NOT connected after 5 s');
-          showFormError('Live connection to the server is not ready (socket not connected after 5 s). Check your internet and press Start again. Your GIF is still selected.');
+          showFormError('Live connection to the server is not ready (socket not connected after 5 s). Check your internet and press Start again. Your picture is still selected.');
           return;
         }
         startLog('socket connected after wait');
@@ -980,13 +813,10 @@
         const fd = new FormData();
         fd.append('image', uploadedFile);
         fd.append('mode', connectMode);
-        fd.append('dpType', dpType);
-        fd.append('pacing', document.querySelector('input[name="pacing"]:checked')?.value || 'safe');
-        fd.append('experimentRaw', dpType === 'gif' && document.getElementById('rawExp').checked ? '1' : '0');
+        fd.append('dpType', 'picture');
         fd.append('phone', connectMode === 'pairing' ? document.getElementById('phoneInput').value.trim() : '');
         fd.append('socketId', socketId || '');
         fd.append('attemptId', attemptId);
-        fd.append('burstConfirm', burstConfirmed ? '1' : '0');
         return fd;
       };
 
@@ -1006,7 +836,7 @@
       if (!res) {
         flowActive = false;
         showScreen('screenLanding');
-        showFormError('Could not reach /api/start after 2 tries (' + (lastNetErr && lastNetErr.message ? lastNetErr.message : 'network error') + '). The server did not answer, so nothing was started. Your GIF is still selected: press Start again.');
+        showFormError('Could not reach /api/start after 2 tries (' + (lastNetErr && lastNetErr.message ? lastNetErr.message : 'network error') + '). The server did not answer, so nothing was started. Your picture is still selected: press Start again.');
         return;
       }
       if (res.ok) {
@@ -1052,86 +882,18 @@
       if (message) document.getElementById('pairCountdown').textContent = message;
     });
 
-    // GIF ladder progress: every attempt moves the bar and says what is being tried.
+    // Progress: every attempt moves the bar and says what is being tried.
     socket.on('progress', ({ percent, message }) => {
       if (typeof percent === 'number') animatePct(percent);
       if (message) document.getElementById('pairCountdown').textContent = message;
     });
 
-    function showGifNote(p) {
-      const el = document.getElementById('gifNote');
-      if (!p || p.dpType !== 'gif') { el.style.display = 'none'; return; }
-      if (p.method === 'raw-animated') { el.style.display = ''; el.textContent = 'Experiment: WhatsApp kept an animated format as your picture. Copy the proof log and send it back.'; return; }
-      if (p.method === 'gif-loop') {
-        const stopped = p.reason === 'stopped' ? ' You stopped it early.' : p.reason === 'refused' ? ' WhatsApp refused frame changes repeatedly, so the session ended early.' : '';
-        const viewer = (p.viewerChanged || 0) > 0
-          ? 'Viewer check: ' + p.viewerChanged + ' checks of your stored picture showed a new frame.'
-          : 'Viewer check: no change was confirmed on the stored picture, so check your profile from another phone.';
-        el.textContent = 'Animated live for ' + p.sessionSeconds + ' s: ' + p.framesAccepted + ' frame changes were set, looping ' + p.framesPerLoop + ' distinct frames. WhatsApp limits how often a profile picture can change, so changes came about every ' + (p.changeIntervalSeconds || 15) + ' s and were held longer when WhatsApp limited them (' + (p.rateLimits || 0) + ' limits).' + stopped + ' ' + viewer + ' ' + (p.mode === 'burst' ? (p.burstFellBack ? 'Burst mode fell back to the safe 15 s cadence after WhatsApp limited it.' : 'Burst mode ran: 4 changes about 3 s apart, then a pause of about 75 s.') : '') + ' The animation runs only while this session is live. After it ends, this device is unlinked and your DP rests on the last frame. WhatsApp rejects animated GIF/WebP profile pictures (not-acceptable), so this live loop is the only animated route.';
-      }
-      else if (p.method === 'gif') el.textContent = p.animated === true ? 'Method: animated GIF. WhatsApp stored all ' + p.frames + ' frames.' : p.animated === false ? 'Method: animated GIF. WhatsApp stored only a still frame, so the animation is not shown on your profile.' : 'Method: animated GIF. Could not confirm the animation on WhatsApp yet; check your profile.';
-      else if (p.method === 'animated-webp') el.textContent = 'Method: animated WebP (accepted by WhatsApp). Open your profile to see whether it animates.';
-      else if (p.method === 'frame-cycle') el.textContent = (p.partial ? 'Method: frame cycling, partial. WhatsApp rate-limited the uploads after ' + p.framesAccepted + ' of ' + p.framesTotal + ' frames, so your picture shows the last frame that was set. ' : 'Method: frame cycling. ' + p.framesAccepted + ' GIF frames were set about 2 seconds apart, and the picture rests on the last one. ') + 'Viewers see the change only when they reload your picture.';
-      else if (p.method === 'static-fallback') el.textContent = 'Method: STATIC fallback. WhatsApp refused every animated format, so your profile shows one frame only.';
-      else el.textContent = 'GIF set.';
-      el.style.display = 'block';
-    }
-
-    socket.on('gif-session', (p) => {
-      showGifSession(p);
-    });
-
-    // Burst is never preselected. Choosing it needs an explicit confirmation; cancelling reverts to Ban-safe.
-    let burstConfirmed = false;
-    document.addEventListener("change", (e) => {
-      if (!e.target) return;
-      if (e.target.name === "pacing") {
-        if (e.target.value === "burst") {
-          const ok = window.confirm("Higher limit/ban risk — test account only, not main account.\n\nBurst changes the picture about every 3 seconds, 4 times, then pauses about 75 seconds. If WhatsApp limits it, it falls back to Ban-safe once and stops on the second limit.\n\nUse Burst only on a test account. Continue with Burst?");
-          if (!ok) {
-            document.querySelector('input[name="pacing"][value="safe"]').checked = true;
-            burstConfirmed = false;
-          } else {
-            burstConfirmed = true;
-          }
-        } else {
-          burstConfirmed = false;
-        }
-        document.getElementById("burstWarn").style.display = document.querySelector('input[name="pacing"]:checked').value === "burst" ? "" : "none";
-      }
-      if (e.target.id === "rawExp") {
-        document.getElementById("rawWarn").style.display = e.target.checked ? "" : "none";
-      }
-    });
-    // Proof log: the server sends the full text when a GIF session ends (success, stop, or failure after the loop).
-    let lastProofText = '';
-    socket.on('proof', (p) => {
-      lastProofText = (p && p.text) || '';
-      document.getElementById('proofBox').style.display = 'block';
-    });
-    document.getElementById('copyProofBtn').addEventListener('click', async () => {
-      const st = document.getElementById('proofStatus');
-      if (!lastProofText) { st.textContent = 'No proof log yet. It appears when the GIF session ends.'; return; }
-      try {
-        await navigator.clipboard.writeText(lastProofText);
-        st.textContent = 'Copied. Paste it into a message and send it back.';
-      } catch (e) {
-        const ta = document.createElement('textarea');
-        ta.value = lastProofText; document.body.appendChild(ta); ta.select();
-        let ok = false; try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
-        ta.remove();
-        st.textContent = ok ? 'Copied. Paste it into a message and send it back.' : 'Copy failed: select the text from the proof box, or ask for the log another way.';
-      }
-    });
-
     socket.on('success', (payload) => {
       flowActive = false;
       stopCountdown();
-      hideGifSession();
       animatePct(100, () => {
         document.getElementById('successImg').src = uploadedBase64 || '';
         wireShareButtons();   // was never called before: share links stayed inert
-        showGifNote(payload);
         showScreen('screenSuccess');
       });
     });

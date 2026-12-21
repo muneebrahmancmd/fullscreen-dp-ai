@@ -7,8 +7,7 @@ import { getDb, getDataDir, User } from "../lib/db.js";
 import { isAdminUser } from "../lib/admin.js";
 import { sendAccessStatusNotification } from "../lib/email.js";
 import { isDemoMode, DEMO_USER } from "../lib/demo.js";
-import { processWhatsApp, type PairMode, type DpType } from "../lib/whatsapp.js";
-import { isGifBuffer } from "../lib/gif-dp.js";
+import { processWhatsApp, type PairMode } from "../lib/whatsapp.js";
 import { normalizePhone } from "../lib/phone.js";
 import { logger } from "../lib/logger.js";
 import { MAX_UPLOAD_BYTES, START_ERRORS, isDuplicateAttempt, multerErrorToStart } from "../lib/start-errors.js";
@@ -194,34 +193,24 @@ router.post("/verify-code", (req: Request, res: Response) => {
 });
 
 router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res: Response) => {
-  const { phone, socketId, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId, burstConfirm } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; pacing?: string; experimentRaw?: string; attemptId?: string; burstConfirm?: string };
-  const reject = (status: number, body: { code: string; error: string; limitBytes?: number }, bytes?: number) => {
-    logger.warn({ code: body.code, reason: body.error, bytes, mode, dpType: dpTypeRaw, pacing: pacingRaw, experimentRaw: experimentRawRaw, attemptId }, "start rejected");
-    res.status(status).json(body);
-  };
-  // GIF options. Safe pacing is the default. Burst and the raw experiment are explicit opt-ins.
-  const pacing: "safe" | "burst" = pacingRaw === "burst" ? "burst" : "safe";
-  const experimentRaw = experimentRawRaw === "1" || experimentRawRaw === "true";
-  // Burst is never the default: the server also refuses it unless the user confirmed the warning.
-  const burstConfirmed = burstConfirm === "1";
+  const { phone, socketId, mode, dpType: dpTypeRaw, attemptId } = req.body as { phone?: string; socketId?: string; mode?: string; dpType?: string; attemptId?: string };
   const file = req.file;
   const pairMode: PairMode = mode === "pairing" ? "pairing" : "qr";
-  // Picture is the default and keeps the existing flow. "gif" selects the animated pipeline.
-  if (dpTypeRaw !== undefined && dpTypeRaw !== "" && dpTypeRaw !== "picture" && dpTypeRaw !== "gif") {
+  const reject = (status: number, body: { code: string; error: string; limitBytes?: number }, bytes?: number) => {
+    logger.warn({ code: body.code, reason: body.error, bytes, mode, dpType: dpTypeRaw, attemptId }, "start rejected");
+    res.status(status).json(body);
+  };
+
+  // Picture only. GIF was removed: any other dpType is refused with code gif-removed.
+  // Pacing, burst and raw-experiment fields from older pages are ignored.
+  if (dpTypeRaw !== undefined && dpTypeRaw !== "" && dpTypeRaw !== "picture") {
     if (file?.path) fs.unlink(file.path, () => {});
-    reject(400, START_ERRORS.badDpType(), file?.size);
+    reject(400, START_ERRORS.gifRemoved(), file?.size);
     return;
   }
-  const dpType: DpType = dpTypeRaw === "gif" ? "gif" : "picture";
 
   if (!file) {
     reject(400, START_ERRORS.noFile());
-    return;
-  }
-
-  if (pacingRaw === "burst" && !burstConfirmed) {
-    if (file.path) fs.unlink(file.path, () => {});
-    reject(400, START_ERRORS.burstNotConfirmed(), file.size);
     return;
   }
 
@@ -231,15 +220,6 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
     logger.info({ attemptId }, "start duplicate attempt ignored");
     res.json({ success: true, mode: pairMode, duplicate: true });
     return;
-  }
-
-  if (dpType === "gif") {
-    const head = await fs.promises.readFile(file.path).then((b) => b.subarray(0, 6)).catch(() => Buffer.alloc(0));
-    if (!isGifBuffer(head)) {
-      if (file.path) fs.unlink(file.path, () => {});
-      reject(400, START_ERRORS.notGif(), file.size);
-      return;
-    }
   }
 
   if (!socketId) {
@@ -259,12 +239,12 @@ router.post("/start", requireActiveAccess, uploadImage, async (req: Request, res
     normalizedPhone = parsed.phone;
   }
 
-  logger.info({ bytes: file.size, mode: pairMode, dpType, pacing, experimentRaw: experimentRaw && dpType === "gif", attemptId }, "start accepted");
+  logger.info({ bytes: file.size, mode: pairMode, attemptId }, "start accepted");
   res.json({ success: true, mode: pairMode });
 
   if (!io) return;
 
-  processWhatsApp({ mode: pairMode, dpType, phone: normalizedPhone, filePath: file.path, socketId, io, pacing, experimentRaw: experimentRaw && dpType === "gif" }).catch((err) => {
+  processWhatsApp({ mode: pairMode, phone: normalizedPhone, filePath: file.path, socketId, io }).catch((err) => {
     logger.error({ err: String(err) }, "[whatsapp] unhandled flow error");
   });
 });
