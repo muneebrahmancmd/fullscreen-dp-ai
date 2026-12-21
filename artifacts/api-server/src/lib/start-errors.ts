@@ -1,6 +1,6 @@
 // Shared contract for POST /api/start failures. Every failure carries a stable
 // `code` so the UI can show a specific message and the proof log can name it.
-// The limit here must match MAX_UPLOAD_BYTES in the page (index.html).
+// Picture only: GIF was removed (RATIO-7 correction). The limit must match MAX_UPLOAD_BYTES in the page.
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
@@ -9,11 +9,9 @@ export type StartErrorCode =
   | "access-denied"
   | "payload-too-large"
   | "no-file"
-  | "not-gif"
-  | "bad-dp-type"
+  | "gif-removed"
   | "missing-socket"
-  | "bad-phone"
-  | "burst-not-confirmed";
+  | "bad-phone";
 
 export interface StartError {
   error: string;
@@ -36,21 +34,13 @@ export const START_ERRORS = {
   }),
   tooLarge: (): StartError => ({
     code: "payload-too-large",
-    error: `File too large. The limit is ${formatMb(MAX_UPLOAD_BYTES)}. Choose a smaller image or a GIF with fewer frames.`,
+    error: `File too large. The limit is ${formatMb(MAX_UPLOAD_BYTES)}. Choose a smaller picture.`,
     limitBytes: MAX_UPLOAD_BYTES,
   }),
-  noFile: (): StartError => ({ code: "no-file", error: "No image uploaded" }),
-  notGif: (): StartError => ({
-    code: "not-gif",
-    error: "GIF mode needs an animated .gif file. Choose a GIF, or switch to Picture mode for photos.",
-  }),
-  badDpType: (): StartError => ({
-    code: "bad-dp-type",
-    error: "Unknown DP type. Choose Picture or GIF.",
-  }),
-  burstNotConfirmed: (): StartError => ({
-    code: "burst-not-confirmed",
-    error: "Burst needs confirmation: higher limit/ban risk — test account only, not main account. Choose Ban-safe, or confirm Burst on your test account.",
+  noFile: (): StartError => ({ code: "no-file", error: "No picture uploaded" }),
+  gifRemoved: (): StartError => ({
+    code: "gif-removed",
+    error: "GIF support has been removed. Upload a picture (JPEG or PNG) instead.",
   }),
   missingSocket: (): StartError => ({
     code: "missing-socket",
