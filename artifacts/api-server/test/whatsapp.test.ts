@@ -86,7 +86,7 @@ class FakeSock extends EventEmitter implements LinkSocket {
   async query(node: { tag: string; attrs: Record<string, string>; content: { tag: string; attrs: Record<string, string>; content: Buffer }[] }) {
     if (node.attrs.xmlns === "md") return {}; // companion-device removal (unlink), not a picture attempt
     this.queryCalls++;
-    if (node.attrs.xmlns !== "w:profile:picture" || node.attrs.to !== "s.whatsapp.net") throw new Error("bad iq attrs");
+    if (node.attrs.xmlns !== "w:profile:picture" || node.attrs.to !== "@s.whatsapp.net") throw new Error("bad iq attrs"); // Baileys S_WHATSAPP_NET
     const img = node.content.find((c) => c.attrs.type === "image")!;
     const prev = node.content.find((c) => c.attrs.type === "preview");
     if (this.picRefusals > 0) {
@@ -106,6 +106,10 @@ class FakeSock extends EventEmitter implements LinkSocket {
       nodes: node.content.map((c) => c.attrs.type),
       previewDims: pm ? { width: pm.width!, height: pm.height! } : undefined,
     });
+  }
+  // Baileys updateProfilePicture (self): same iq as query(), built by the library (cover-crop happens in Baileys).
+  async updateProfilePicture(_jid: string, img: Buffer) {
+    return this.query({ tag: "iq", attrs: { to: "@s.whatsapp.net", type: "set", xmlns: "w:profile:picture" }, content: [{ tag: "picture", attrs: { type: "image" }, content: img }] } as never);
   }
   async sendMessage(jid: string, c: { text: string }) {
     this.sent.push(jid + ":" + c.text.slice(0, 10));
@@ -195,7 +199,7 @@ test("QR mode: qr event emits a PNG data URL to the owning socket only, and refr
   }
 });
 
-test("QR mode: scan → isNewLogin → 515 restart → open → DP set (1080x1920 ladder step 1, 9:16) → logout → success", async () => {
+test("QR mode: scan → isNewLogin → 515 restart → open → DP set (D1 405x720 9:16, first attempt) → logout → success", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -214,7 +218,7 @@ test("QR mode: scan → isNewLogin → 515 restart → open → DP set (1080x192
   await a.done;
   assert.equal(s2.picCalls.length, 1);
   assert.equal(s2.picCalls[0].jid, "923001234567@s.whatsapp.net");
-  assert.deepEqual(s2.picCalls[0].dims, { width: 1080, height: 1920 });
+  assert.deepEqual(s2.picCalls[0].dims, { width: 405, height: 720 });
   assert.equal(s2.logoutCalls, 1, "device is unlinked after the picture is set");
   const steps = h.events("step").map((s: any) => `${s.index}:${s.status}`);
   assert.ok(steps.includes("4:done") && steps.includes("5:done"));
@@ -412,7 +416,7 @@ test("concurrency cap queues the extra flow until a slot is released", async () 
 
 // ── Picture variants in one linked session: order, preview node, ratio fallback, pacing, caps, auto-unlink ──
 
-test("variants: A1 (baileys-standard, one picture node, 1080x1920) is tried first and accepted", async () => {
+test("variants: D1 (405x720 9:16, one picture node, to=@s.whatsapp.net) is tried first and accepted", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -422,12 +426,12 @@ test("variants: A1 (baileys-standard, one picture node, 1080x1920) is tried firs
   const c = h.socks[0].picCalls;
   assert.equal(c.length, 1, "one accepted upload");
   assert.equal(h.socks[0].queryCalls, 1, "accepted on the first attempt");
-  assert.deepEqual(c[0].nodes, ["image"], "A1 sends exactly one picture node (Baileys standard)");
-  assert.deepEqual(c[0].dims, { width: 1080, height: 1920 });
+  assert.deepEqual(c[0].nodes, ["image"], "D1 sends exactly one picture node (Baileys standard)");
+  assert.deepEqual(c[0].dims, { width: 405, height: 720 });
   assert.equal(h.socks[0].logoutCalls, 1, "device unlinked after success");
 });
 
-test("variants: A1 refused → A2 (same size + 96x96 preview node) accepted", async () => {
+test("variants: D1 refused → D2 (360x640 9:16, still one picture node, no preview) accepted", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -437,25 +441,24 @@ test("variants: A1 refused → A2 (same size + 96x96 preview node) accepted", as
   await a.done;
   const c = h.socks[0].picCalls;
   assert.equal(c.length, 1);
-  assert.equal(h.socks[0].queryCalls, 2, "second attempt is the preview variant");
-  assert.deepEqual(c[0].nodes, ["image", "preview"]);
-  assert.deepEqual(c[0].previewDims, { width: 96, height: 96 }, "preview is a 96x96 square");
-  assert.deepEqual(c[0].dims, { width: 1080, height: 1920 });
+  assert.equal(h.socks[0].queryCalls, 2, "second attempt is D2");
+  assert.deepEqual(c[0].nodes, ["image"], "no preview node in the new ladder");
+  assert.deepEqual(c[0].dims, { width: 360, height: 640 });
   assert.equal(h.socks[0].logoutCalls, 1);
 });
 
-test("variants: refused A1–B1 (six attempts) → C1 ratio fallback 9:18 at 720 (edge-copy, in band) accepted", async () => {
+test("variants: refused D1–D4 (four attempts) → D5 607x1080 (height 1080, in band) accepted", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
   h.socks[0].authState.creds.registered = false;
-  h.socks[0].picRefusals = 6;
+  h.socks[0].picRefusals = 4;
   h.socks[0].emit("connection.update", { connection: "open" });
   await a.done;
   const c = h.socks[0].picCalls;
   assert.equal(c.length, 1);
-  assert.equal(h.socks[0].queryCalls, 7, "six refused, seventh accepted");
-  assert.deepEqual(c[0].dims, { width: 720, height: 1440 }, "9:18 fallback at 720 wide");
+  assert.equal(h.socks[0].queryCalls, 5, "four refused, fifth accepted");
+  assert.deepEqual(c[0].dims, { width: 607, height: 1080 }, "D5: 607x1080, 9:16 band");
   assert.equal(h.socks[0].logoutCalls, 1);
 });
 
@@ -468,7 +471,7 @@ test("variants: refused at every variant → profile_failed after the capped lis
   h.socks[0].emit("connection.update", { connection: "open" });
   await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "profile_failed");
   assert.equal(h.socks[0].picCalls.length, 0, "nothing accepted");
-  assert.equal(h.socks[0].queryCalls, 8, "9:16 source: 8 distinct variants, each tried once");
+  assert.equal(h.socks[0].queryCalls, 9, "9 sent: D1–D6, D8 (jimp), D10 square, D9 native; D7 skipped (no LID)");
   assert.equal(h.socks[0].logoutCalls, 1, "device unlinked on failure");
 });
 
@@ -481,9 +484,11 @@ test("variants: 15 s ban-safe pacing between attempts, never before the first", 
   h.socks[0].picRefusals = 99;
   h.socks[0].emit("connection.update", { connection: "open" });
   await assert.rejects(a.done);
-  const picWaits = waits.filter((ms) => ms === 15000);
-  assert.equal(picWaits.length, h.socks[0].queryCalls - 1, "one wait between each pair of attempts");
-  assert.equal(h.socks[0].queryCalls, 8);
+  // Each gap between two sends is a 15 s countdown made of 1 s steps (one progress event per second).
+  const gaps = h.socks[0].queryCalls - 1; // 9 sends (D9 native goes through the same mock iq): 8 gaps
+  assert.equal(waits.filter((ms) => ms === 1000).length, 15 * gaps, "15 one-second steps per gap");
+  assert.ok(!waits.includes(0), "no zero-length pacing");
+  assert.equal(h.socks[0].queryCalls, 9);
 });
 
 test("variants: rate-overlimit stops the picture attempts at once (no retry inside the penalty) and unlinks", async () => {
