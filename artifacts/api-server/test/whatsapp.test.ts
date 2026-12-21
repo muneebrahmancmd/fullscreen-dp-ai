@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import sharp from "sharp";
 import { normalizePhone } from "../src/lib/phone.js";
 import { qrToDataUrl } from "../src/lib/qr.js";
 import {
@@ -70,6 +71,7 @@ class FakeSock extends EventEmitter implements LinkSocket {
   pairCodes = ["ABCD1234", "EFGH5678"];
   picCalls: { jid: string; size: number; dims?: { width: number; height: number } }[] = [];
   picFailures = 0;
+  picRefusals = 0; // WhatsApp refuses the size (not-acceptable)
   logoutCalls = 0;
   sent: string[] = [];
   ended = 0;
@@ -78,6 +80,10 @@ class FakeSock extends EventEmitter implements LinkSocket {
     return this.pairCodes[this.pairCalls.length - 1] ?? "ZZZZ9999";
   }
   async updateProfilePicture(jid: string, content: Buffer, dims?: { width: number; height: number }) {
+    if (this.picRefusals > 0) {
+      this.picRefusals--;
+      throw new Error("not-acceptable");
+    }
     if (this.picFailures > 0) {
       this.picFailures--;
       throw new Error("temporary upload failure");
@@ -120,7 +126,8 @@ function harness() {
   return { sent, io, socks, makeSocket, dir, loadAuth, events };
 }
 
-const PNG_OR_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 16]);
+// A real 9:16 JPEG (decodable), so the picture ladder runs for real.
+const PNG_OR_JPEG = await sharp({ create: { width: 900, height: 1600, channels: 3, background: { r: 20, g: 120, b: 200 } } }).jpeg().toBuffer();
 const tick = () => new Promise((r) => setTimeout(r, 5));
 /** Poll until a condition holds (QR rendering is async). */
 async function waitFor(cond: () => boolean, ms = 2000): Promise<void> {
@@ -171,7 +178,7 @@ test("QR mode: qr event emits a PNG data URL to the owning socket only, and refr
   }
 });
 
-test("QR mode: scan → isNewLogin → 515 restart → open → DP set (2160x3840, 9:16) → logout → success", async () => {
+test("QR mode: scan → isNewLogin → 515 restart → open → DP set (1080x1920 ladder step 1, 9:16) → logout → success", async () => {
   const h = harness();
   const a = startLinkAttempt(baseOpts(h, "qr"));
   await tick();
@@ -190,7 +197,7 @@ test("QR mode: scan → isNewLogin → 515 restart → open → DP set (2160x384
   await a.done;
   assert.equal(s2.picCalls.length, 1);
   assert.equal(s2.picCalls[0].jid, "923001234567@s.whatsapp.net");
-  assert.deepEqual(s2.picCalls[0].dims, { width: 2160, height: 3840 });
+  assert.deepEqual(s2.picCalls[0].dims, { width: 1080, height: 1920 });
   assert.equal(s2.logoutCalls, 1, "device is unlinked after the picture is set");
   const steps = h.events("step").map((s: any) => `${s.index}:${s.status}`);
   assert.ok(steps.includes("4:done") && steps.includes("5:done"));
@@ -386,3 +393,48 @@ test("concurrency cap queues the extra flow until a slot is released", async () 
   assert.equal(activeFlowCount(), 0);
 });
 
+// ── RATIO-7: ladder steps down only on rejection; pairing and QR auto-unlink ──
+
+test("picture ladder: WhatsApp refuses 1080 (not-acceptable) → steps down to 720 and is accepted", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = false;
+  h.socks[0].picRefusals = 1;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await a.done;
+  assert.equal(h.socks[0].picCalls.length, 1, "one accepted upload");
+  assert.deepEqual(h.socks[0].picCalls[0].dims, { width: 720, height: 1280 }, "accepted at ladder step 2");
+  assert.equal(h.socks[0].logoutCalls, 1, "device unlinked after success");
+});
+
+test("picture ladder: refused at every step → profile_failed, device unlinked", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "qr"));
+  await tick();
+  h.socks[0].authState.creds.registered = false;
+  h.socks[0].picRefusals = 99;
+  h.socks[0].emit("connection.update", { connection: "open" });
+  await assert.rejects(a.done, (e: unknown) => (e as WaFlowError).kind === "profile_failed");
+  assert.equal(h.socks[0].picCalls.length, 0, "nothing accepted");
+  assert.equal(h.socks[0].logoutCalls, 1, "device unlinked on failure");
+});
+
+test("pairing mode: after pairing, the device is auto-unlinked once the picture is set", async () => {
+  const h = harness();
+  const a = startLinkAttempt(baseOpts(h, "pairing"));
+  await tick();
+  const s1 = h.socks[0];
+  s1.emit("connection.update", { connection: "connecting", qr: "2@ref,k==" });
+  await tick();
+  s1.authState.creds.registered = false;
+  s1.emit("connection.update", { connection: "close", lastDisconnect: { error: { output: { statusCode: 515 } } } });
+  await tick();
+  const s2 = h.socks[1];
+  s2.authState.creds.registered = false;
+  s2.emit("connection.update", { connection: "open" });
+  await a.done;
+  assert.equal(s2.picCalls.length, 1, "picture set once");
+  assert.equal(s2.logoutCalls, 1, "pairing device auto-unlinked after success");
+  assert.equal(h.events("success").length, 1);
+});
