@@ -97,3 +97,43 @@ test("classify: a validation refusal (400 bad-phone) stops at once with the serv
   assert.equal(v.kind, "rejected");
   assert.match(v.message, /Enter the full number \(HTTP 400, bad-phone\)/);
 });
+
+test("pass-through: only a browser decode failure on a file the server can take (≤10 MB) is sent unchanged", () => {
+  const decodeFail = Object.assign(new Error("x"), { code: "decode-failed" });
+  assert.equal(UP.canPassThrough(decodeFail, 4 * 1024 * 1024), true);
+  assert.equal(UP.canPassThrough(decodeFail, 11 * 1024 * 1024), false, "too big for the server limit");
+  assert.equal(UP.canPassThrough(Object.assign(new Error("y"), { code: "source-too-large" }), 1024), false);
+  assert.equal(UP.canPassThrough(undefined, 1024), false);
+  assert.equal(UP.SERVER_LIMIT_BYTES, 10 * 1024 * 1024);
+});
+
+test("sniff: the format is read from the bytes, not the name (WebP / JPEG / PNG / unknown)", () => {
+  const webp = Buffer.from("RIFF\x10\x00\x00\x00WEBPVP8 ", "latin1");
+  assert.equal(UP.sniffFormat(new Uint8Array(webp)), "webp");
+  assert.equal(UP.sniffFormat(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), "jpeg");
+  assert.equal(UP.sniffFormat(new Uint8Array([0x89, 0x50, 0x4e, 0x47])), "png");
+  assert.equal(UP.sniffFormat(new Uint8Array([1, 2, 3])), "unknown");
+});
+
+test("WebP completeness: a file shorter than its RIFF length is cut off; a whole file is complete", () => {
+  const fs2 = require("fs");
+  const path2 = require("path");
+  const dir = path2.join(__dirname2(), "..", "test", "fixtures");
+  const whole = fs2.readFileSync(path2.join(dir, "poster-1080x2400.webp"));
+  const cut = fs2.readFileSync(path2.join(dir, "corrupt-truncated.webp"));
+  assert.equal(UP.webpIsComplete(new Uint8Array(whole.subarray(0, 12)), whole.length), true);
+  assert.equal(UP.webpIsComplete(new Uint8Array(cut.subarray(0, 12)), cut.length), false);
+  // A JPEG is not judged by this rule.
+  assert.equal(UP.webpIsComplete(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]), 12), true);
+});
+
+function __dirname2(): string {
+  return new URL(".", import.meta.url).pathname;
+}
+
+test("classify: an unreadable picture (400 unreadable-picture) stops with the server's clear message, no keep-picture note needed", () => {
+  const v = UP.classifyStartFailure({ status: 400, code: "unreadable-picture", message: "This file could not be read as a picture. Use a JPEG, PNG or WebP picture.", networkError: false });
+  assert.equal(v.action, "stop");
+  assert.equal(v.kind, "unreadable");
+  assert.match(v.message, /JPEG, PNG or WebP/);
+});

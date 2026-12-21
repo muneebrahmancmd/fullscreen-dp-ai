@@ -83,3 +83,19 @@ test("upload: a declared Content-Length far over the limit is refused with JSON 
     await s.close();
   }
 });
+
+test("upload: a WebP with a .jpg name and application/octet-stream type is accepted (bytes decide, not the name)", async () => {
+  const sharp = (await import("sharp")).default;
+  const webp = await sharp({ create: { width: 1080, height: 2400, channels: 3, background: "#336699" } }).webp({ quality: 80 }).toBuffer();
+  const s = await serve();
+  try {
+    const fd = new FormData();
+    fd.append("image", new Blob([new Uint8Array(webp)], { type: "application/octet-stream" }), "poster.jpg");
+    const r = await fetch(s.url, { method: "POST", body: fd });
+    const body = await r.json() as any;
+    assert.equal(r.status, 200);
+    assert.equal(body.bytes, webp.length);
+  } finally {
+    await s.close();
+  }
+});

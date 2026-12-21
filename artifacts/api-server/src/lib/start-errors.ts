@@ -11,12 +11,14 @@ export type StartErrorCode =
   | "no-file"
   | "gif-removed"
   | "missing-socket"
-  | "bad-phone";
+  | "bad-phone"
+  | "unreadable-picture";
 
 export interface StartError {
   error: string;
   code: StartErrorCode;
   limitBytes?: number;
+  reason?: string;
 }
 
 export function formatMb(bytes: number): string {
@@ -38,6 +40,11 @@ export const START_ERRORS = {
     limitBytes: MAX_UPLOAD_BYTES,
   }),
   noFile: (): StartError => ({ code: "no-file", error: "No picture uploaded" }),
+  unreadable: (reason: string): StartError => ({
+    code: "unreadable-picture",
+    error: "This file could not be read as a picture. Use a JPEG, PNG or WebP picture (GIF, HEIC, BMP and other formats are not supported).",
+    reason,
+  }),
   gifRemoved: (): StartError => ({
     code: "gif-removed",
     error: "GIF support has been removed. Upload a picture (JPEG or PNG) instead.",
