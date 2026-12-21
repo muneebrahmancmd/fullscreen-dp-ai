@@ -26,19 +26,21 @@ test("WebP 1080x2400 (9:20 poster) → JPEG 1080x2400, ratio exact, source forma
   assert.deepEqual([out.width, out.height], [1080, 2400]);
 });
 
-test("large WebP 3000x6667 (9:20, decoded from real bytes) → JPEG → picture plan keeps 9:20 → A1 renders 1080x2400", async () => {
+test("large WebP 3000x6667 (9:20, decoded from real bytes) → JPEG → picture plan keeps 9:20 → E1 renders 1080x2400", async () => {
   const webp = await sharp({ create: { width: 3000, height: 6667, channels: 3, noise: { type: "gaussian", mean: 128, sigma: 40 } } })
     .webp({ quality: 80 }).toBuffer();
   const r = await normalizeToJpeg(webp);
   assert.equal(r.sourceFormat, "webp");
   assert.deepEqual([r.sourceWidth, r.sourceHeight], [3000, 6667]);
   const plan = await planPicture(r.buf);
-  // 3000/6667 = 0.44990, a hair narrower than 9:20 (0.45): the band rule fills left/right to 9:20 (edge copy, no crop).
-  assert.equal(plan.mode, "extend-horizontal");
-  assert.equal(plan.targetRatio, 9 / 20);
-  const d1 = await renderVariant(r.buf, plan.sourceRatio, variantSequence()[0]!);
-  assert.deepEqual([d1.width, d1.height], [405, 720]);
-  assert.equal(d1.fill, "extend-lr", "the 9:16 canvas is wider than the 0.4499 source: edge-copy left/right, no crop");
+  // Scaled to 1080 wide, the picture is 1080x2400 exactly (3000/6667 scales to 2400.1 tall, so 9:20 holds).
+  // Planning then sees an exact 9:20 source: keep-exact, no fill at all.
+  assert.deepEqual([plan.sourceW, plan.sourceH], [1080, 2400]);
+  assert.equal(plan.mode, "keep-exact");
+  assert.equal(plan.targetRatio, 1080 / 2400);
+  const e1 = await renderVariant(r.buf, plan.sourceRatio, variantSequence(plan)[0]!);
+  assert.deepEqual([e1.width, e1.height], [1080, 2400], "E1 is the exact 9:20 1080 rung");
+  assert.equal(e1.fill, "none", "exact ratio: no fill, no bars");
 });
 
 test("animated WebP (3 frames): first frame only, still picture, dimensions of frame 1", async () => {
@@ -85,4 +87,44 @@ test("bytes decide the format: the same WebP with a .jpg name or no extension no
   const b = await normalizeToJpeg(Buffer.from(fixture("poster-1080x2400.webp")));
   assert.equal(a.sourceFormat, b.sourceFormat);
   assert.equal(a.buf.length, b.buf.length);
+});
+
+// ── Quality chain: no double compression, exact ratio, alpha flattened onto the edge colour ──
+
+test("JPEG already sRGB, unrotated, opaque and at most 1080 px: passed through byte-for-byte (no re-encode)", async () => {
+  const src = await sharp({ create: { width: 1080, height: 2400, channels: 3, background: { r: 60, g: 120, b: 200 } } })
+    .jpeg({ quality: 90 }).toBuffer();
+  const r = await normalizeToJpeg(src);
+  assert.equal(r.passthrough, true);
+  assert.ok(r.buf.equals(src), "same bytes, not re-encoded");
+  assert.equal(r.flatten, "none");
+});
+
+test("JPEG wider than 1080 px: encoded once to q95, scaled to 1080 wide, ratio kept", async () => {
+  const src = await sharp({ create: { width: 2160, height: 4800, channels: 3, background: { r: 60, g: 120, b: 200 } } })
+    .jpeg({ quality: 90 }).toBuffer();
+  const r = await normalizeToJpeg(src);
+  assert.equal(r.passthrough, false);
+  const m = await sharp(r.buf).metadata();
+  assert.equal(m.width, 1080, "scaled to 1080 wide");
+  assert.equal(m.height, 2400, "2160x4800 is 9:20, so 1080x2400 exactly");
+});
+
+test("transparent PNG: alpha flattened onto the picture's edge colour (red), not white", async () => {
+  const w = 60, h = 120;
+  const raw = Buffer.alloc(w * h * 4, 0);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    const border = x === 0 || y === 0 || x === w - 1 || y === h - 1;
+    if (border) { raw[i] = 220; raw[i + 1] = 20; raw[i + 2] = 20; raw[i + 3] = 255; }
+    else { raw[i] = 0; raw[i + 1] = 0; raw[i + 2] = 0; raw[i + 3] = 0; } // transparent centre
+  }
+  const png = await sharp(raw, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+  const r = await normalizeToJpeg(png);
+  assert.match(r.flatten, /^edge rgb\(22\d,\d+,\d+\)$/, `flatten colour ${r.flatten}`);
+  const px = await sharp(r.buf).raw().toBuffer({ resolveWithObject: true });
+  const corner = px.data.subarray(0, 3);
+  assert.ok(corner[0]! > 180 && corner[1]! < 90, `corner is the edge red, got ${[...corner]}`);
+  const centre = px.data.subarray(((60 * px.info.width) + 30) * 3, ((60 * px.info.width) + 30) * 3 + 3);
+  assert.ok(centre[0]! > 180 && centre[1]! < 90, "transparent centre takes the same edge colour, not white");
 });

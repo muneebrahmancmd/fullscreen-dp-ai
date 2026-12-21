@@ -597,6 +597,7 @@
     <div class="success-circle">✓</div>
     <h2 class="success-title">Profile Updated</h2>
     <p class="success-sub">Your fullscreen DP is now live on WhatsApp</p>
+    <p class="success-sub" id="successDetail" style="font-family:'DM Mono',monospace;font-size:0.75rem;"></p>
     <pre id="startLog" style="display:none;white-space:pre-wrap;font-size:11px;opacity:.85;margin:8px 0"></pre>
     <img class="success-img" id="successImg" src="" alt="Your DP" />
     <div class="share-card">
@@ -950,6 +951,10 @@
 
     socket.on('success', (payload) => {
       flowActive = false;
+      if (payload && payload.variant) {
+        var q = payload.quality === 'as-received' ? 'as received (browser q0.95)' : 'q' + payload.quality;
+        document.getElementById('successDetail').textContent = 'Accepted: ' + payload.width + 'x' + payload.height + ' · ratio ' + payload.ratio + ' · ' + q + ' · ' + payload.KB + ' KB · ' + payload.variant;
+      }
       stopCountdown();
       animatePct(100, () => {
         document.getElementById('successImg').src = previewObjectUrl || '';

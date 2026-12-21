@@ -1,21 +1,29 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { planRatio } from "../src/lib/picture-ratio.js";
 import { variantSequence, type PictureVariant } from "../src/lib/picture-variants.js";
 import { runPictureAttempts, attemptPercent, type AttemptDeps, type AttemptPayload } from "../src/lib/picture-attempts.js";
 
-const payload = (): AttemptPayload => ({ buf: Buffer.alloc(1024), width: 405, height: 720, encoder: "sharp", fill: "extend-lr" });
+const plan920 = planRatio(1080, 2400);
+const REJECT = "info query returned status 406: not-acceptable";
 
-function harness(over: Partial<AttemptDeps> & { reject?: (v: PictureVariant, n: number) => string | null; hang?: (v: PictureVariant) => boolean } = {}) {
+// Payload of the requested rung: the size and quality come from the variant, so the log checks are real.
+const payloadFor = (v: PictureVariant): AttemptPayload => {
+  const h = Math.round(v.width / v.targetRatio);
+  return { buf: Buffer.alloc(v.width * 4), width: v.width, height: h, quality: v.kind === "exact" && v.passthroughIfSame ? "as-received" : v.quality, fill: "none", passthrough: v.passthroughIfSame };
+};
+
+type Over = Partial<AttemptDeps> & { reject?: (v: PictureVariant, n: number) => string | null; hang?: (v: PictureVariant) => boolean };
+
+function harness(over: Over = {}) {
   const events: { event: string; payload: { percent: number; message: string } }[] = [];
   const logs: { msg: string; extra?: Record<string, unknown> }[] = [];
   const sends: string[] = [];
   const sleeps: number[] = [];
   let n = 0;
   const deps: AttemptDeps = {
-    variants: variantSequence(),
-    lidJid: undefined,
-    jimpAvailable: true,
-    render: async () => payload(),
+    variants: variantSequence(plan920),
+    render: async (v) => payloadFor(v),
     send: async (v) => {
       n++;
       sends.push(v.name);
@@ -32,49 +40,87 @@ function harness(over: Partial<AttemptDeps> & { reject?: (v: PictureVariant, n: 
   return { deps, events, logs, sends, sleeps };
 }
 
+test("the first send is E1: the exact 1080x2400 rung at q92, before any fallback", async () => {
+  const h = harness();
+  const out = await runPictureAttempts(h.deps);
+  assert.equal(out.ok, true);
+  assert.equal(h.sends[0], "E1 exact 1080x2400 q92");
+  assert.ok(out.ok && out.width === 1080 && out.height === 2400 && out.quality === "as-received" && out.passthrough);
+});
+
+test("step down only on rejection: E1 refused → E2 (q85) accepted, no other rungs sent", async () => {
+  const h = harness({ reject: (_v, n) => (n === 1 ? REJECT : null) });
+  const out = await runPictureAttempts(h.deps);
+  assert.equal(out.ok, true);
+  assert.deepEqual(h.sends, ["E1 exact 1080x2400 q92", "E2 exact 1080x2400 q85"]);
+  assert.ok(out.ok && out.quality === 85 && out.attempts === 2);
+});
+
 test("progress: percent moves 65 → 95 in order, one event per attempt, names attempt x/N and the variant", async () => {
-  const h = harness({ reject: () => "info query returned status 406: not-acceptable" });
+  const h = harness({ reject: () => REJECT });
   const out = await runPictureAttempts(h.deps);
   assert.equal(out.ok, false);
   const pcts = h.events.map((e) => e.payload.percent);
   assert.deepEqual([...pcts].sort((a, b) => a - b), pcts, "never goes backwards");
   assert.equal(Math.min(...pcts), 65);
   assert.equal(Math.max(...pcts), 95);
-  for (const name of h.sends) {
-    assert.ok(h.events.some((e) => e.payload.message.includes(name)), `progress names ${name}`);
-  }
-  assert.ok(h.events.some((e) => /Picture attempt 1\/10: D1 tall 405x720 9:16 — sending/.test(e.payload.message)));
+  for (const name of h.sends) assert.ok(h.events.some((e) => e.payload.message.includes(name)), `progress names ${name}`);
+  assert.ok(h.events.some((e) => /Picture attempt 1\/13: E1 exact 1080x2400 q92 — sending/.test(e.payload.message)));
   assert.ok(h.events.some((e) => /rejected \(info query returned status 406/.test(e.payload.message)));
 });
 
-test("countdown: a 15 s pacing shows Next picture attempt … in 15 s … 1 s before the next send", async () => {
-  const h = harness({ reject: (_v, n) => (n === 1 ? "info query returned status 406: not-acceptable" : null) });
+test("countdown: 15 s pacing shows Next picture attempt … in 15 s … 1 s before the next send", async () => {
+  const h = harness({ reject: (_v, n) => (n === 1 ? REJECT : null) });
   const out = await runPictureAttempts(h.deps);
   assert.equal(out.ok, true);
-  const countdown = h.events.filter((e) => /Next picture attempt 2\/10 in \d+ s/.test(e.payload.message)).map((e) => e.payload.message);
-  assert.equal(countdown[0], "Next picture attempt 2/10 in 15 s");
+  const countdown = h.events.filter((e) => /Next picture attempt 2\/13 in \d+ s/.test(e.payload.message)).map((e) => e.payload.message);
+  assert.equal(countdown[0], "Next picture attempt 2/13 in 15 s");
   assert.equal(countdown.length, 15);
   assert.equal(h.sleeps.filter((ms) => ms === 1000).length, 15, "one real second per countdown step");
 });
 
 test("query timeout: a hung send counts as rejected after the timeout, and the ladder moves on", async () => {
-  const h = harness({ hang: (v) => v.name.startsWith("D1 "), timeoutMs: 20, paceMs: 1000 });
+  const h = harness({ hang: (v) => v.name.startsWith("E1 "), timeoutMs: 20, paceMs: 1000 });
   const out = await runPictureAttempts(h.deps);
-  assert.equal(out.ok, true, "second variant accepted");
-  assert.ok(out.ok && out.variant.startsWith("D2 "));
-  const rejected = h.logs.find((l) => l.msg === "picture attempt" && l.extra?.variant === h.sends[0]);
+  assert.equal(out.ok, true, "second rung accepted");
+  assert.ok(out.ok && out.variant.startsWith("E2 "));
+  const rejected = h.logs.find((l) => l.msg === "picture attempt" && l.extra?.variant === "E1 exact 1080x2400 q92");
   assert.match(String(rejected?.extra?.reason), /timed out after 20ms/);
   assert.equal(rejected?.extra?.accepted, false);
 });
 
-test("success stops the ladder: later variants are not sent, progress ends at the accepted attempt", async () => {
-  const h = harness({ reject: (_v, n) => (n <= 2 ? "info query returned status 406: not-acceptable" : null), paceMs: 1000 });
+test("success stops the ladder: later rungs are not sent, progress ends at the accepted attempt", async () => {
+  const h = harness({ reject: (_v, n) => (n <= 2 ? REJECT : null), paceMs: 1000 });
   const out = await runPictureAttempts(h.deps);
   assert.equal(out.ok, true);
   assert.equal(h.sends.length, 3);
   assert.ok(out.ok && out.attempts === 3);
-  assert.ok(h.events.some((e) => e.payload.message.startsWith("Picture attempt 3/10 accepted")));
+  assert.ok(h.events.some((e) => e.payload.message.startsWith("Picture attempt 3/13 accepted")));
   assert.equal(h.logs.filter((l) => l.msg === "picture attempt" && l.extra?.accepted === true).length, 1);
+});
+
+test("accepted result carries the size, ratio, quality and KB that were actually sent", async () => {
+  const h = harness({ reject: (_v, n) => (n === 1 ? REJECT : null), paceMs: 1000 });
+  const out = await runPictureAttempts(h.deps);
+  assert.ok(out.ok);
+  if (!out.ok) return;
+  assert.equal(out.variant, "E2 exact 1080x2400 q85");
+  assert.equal(out.width, 1080);
+  assert.equal(out.height, 2400);
+  assert.equal(out.ratio, 0.45);
+  assert.equal(out.quality, 85);
+  assert.equal(out.KB, 4, "4320 bytes sent = 4 KB");
+});
+
+test("log: every accepted attempt logs output, ratio, quality, KB and accepted:true", async () => {
+  const h = harness({ reject: (_v, n) => (n === 1 ? REJECT : null), paceMs: 1000 });
+  await runPictureAttempts(h.deps);
+  const ok = h.logs.find((l) => l.msg === "picture attempt" && l.extra?.accepted === true);
+  assert.ok(ok);
+  assert.equal(ok?.extra?.output, "1080x2400");
+  assert.equal(ok?.extra?.ratio, 0.45);
+  assert.equal(ok?.extra?.quality, 85);
+  assert.ok(typeof ok?.extra?.KB === "number");
 });
 
 test("rate-overlimit stops at once: no further attempts and no retry inside the penalty", async () => {
@@ -88,7 +134,6 @@ test("rate-overlimit stops at once: no further attempts and no retry inside the 
 test("connection closed stops the ladder", async () => {
   const h = harness({ reject: () => "Connection Closed" });
   const out = await runPictureAttempts(h.deps);
-  assert.equal(out.ok, false);
   assert.ok(!out.ok && out.stopped === "closed");
   assert.equal(h.sends.length, 1);
 });
@@ -100,56 +145,36 @@ test("socket already closed before the first attempt: nothing is sent", async ()
   assert.equal(h.sends.length, 0);
 });
 
-test("skipped variants: no LID means D7 is skipped (logged, no pacing); no jimp means D8 is skipped", async () => {
-  const h = harness({ reject: () => "info query returned status 406: not-acceptable", jimpAvailable: false, paceMs: 1000 });
-  const out = await runPictureAttempts(h.deps);
-  assert.equal(out.ok, false);
-  assert.ok(!h.sends.some((s) => s.startsWith("D7 ")), "D7 not sent without a LID");
-  assert.ok(!h.sends.some((s) => s.startsWith("D8 ")), "D8 not sent without jimp");
-  assert.equal(h.logs.filter((l) => l.msg === "picture attempt skipped").length, 2);
-  assert.equal(h.sends.length, 8, "8 variants actually sent: D1–D6, D10, D9");
-  assert.equal(h.sends[h.sends.length - 1], variantSequence()[9]!.name, "D9 native is the last send");
-});
-
-test("with a LID, D7 is sent with target = own LID and targetJidType lid in the log", async () => {
-  const h = harness({ reject: () => "info query returned status 406: not-acceptable", lidJid: "123456789@lid", paceMs: 1000 });
-  const targets: (string | undefined)[] = [];
-  h.deps.send = async (v, _p, target) => { targets.push(v.name.startsWith("D7 ") ? target : undefined); h.sends.push(v.name); throw new Error("info query returned status 406: not-acceptable"); };
-  await runPictureAttempts(h.deps);
-  assert.ok(targets.includes("123456789@lid"));
-  const d7 = h.logs.find((l) => l.extra?.variant?.toString().startsWith("D7 "));
-  assert.equal(d7?.extra?.targetJidType, "lid");
-  assert.equal(d7?.extra?.toJidType, "server");
-});
-
 test("a render error is a rejected attempt with its reason, and the ladder continues", async () => {
   const h = harness({ paceMs: 1000 });
-  h.deps.render = async (v) => { if (v.name.startsWith("D1 ")) throw new Error("boom render"); return payload(); };
+  h.deps.render = async (v) => { if (v.name.startsWith("E1 ")) throw new Error("boom render"); return payloadFor(v); };
   const out = await runPictureAttempts(h.deps);
   assert.equal(out.ok, true);
-  assert.ok(out.ok && out.variant.startsWith("D2 "));
+  assert.ok(out.ok && out.variant.startsWith("E2 "));
+  assert.ok(h.logs.some((l) => l.msg === "picture attempt" && l.extra?.reason === "boom render"));
 });
 
-test("every attempt log line carries the variant, toJidType, encoder, dims and KB fields", async () => {
-  const h = harness({ reject: () => "info query returned status 406: not-acceptable", paceMs: 1000 });
+test("full refusal sends the whole ladder once, square last, then exhausts", async () => {
+  const h = harness({ reject: () => REJECT, paceMs: 1000 });
+  const out = await runPictureAttempts(h.deps);
+  assert.ok(!out.ok && out.stopped === "exhausted");
+  assert.equal(h.sends.length, 13, "9:20 source: 9 exact + 2 at 9:18 + 9:16 + square = 13");
+  assert.equal(h.sends.at(-1), "S1 square-fallback 1080x1080 q92");
+});
+
+test("every attempt log line carries variant, toJidType, output and quality fields", async () => {
+  const h = harness({ reject: () => REJECT, paceMs: 1000 });
   await runPictureAttempts(h.deps);
   const lines = h.logs.filter((l) => l.msg === "picture attempt");
-  assert.ok(lines.length >= 8);
+  assert.ok(lines.length >= 12);
   for (const l of lines) {
     assert.equal(l.extra?.toJidType, "server");
-    assert.ok("encoder" in (l.extra ?? {}) && "variant" in (l.extra ?? {}) && "reason" in (l.extra ?? {}));
+    assert.ok("variant" in (l.extra ?? {}) && "reason" in (l.extra ?? {}) && "output" in (l.extra ?? {}) && "quality" in (l.extra ?? {}));
   }
-  assert.ok(lines.some((l) => l.extra?.KB === 1 && l.extra?.output === "405x720"));
 });
 
 test("progress percent helper: 65 at start, 95 after the last of N attempts, never above 95", () => {
-  assert.equal(attemptPercent(0, 10, false), 65);
-  assert.equal(attemptPercent(9, 10, true), 95);
-  for (let i = 0; i < 10; i++) assert.ok(attemptPercent(i, 10, true) <= 95);
-});
-
-test("square last: D10 square-fallback comes before the D9 Baileys native last resort", () => {
-  const seq = variantSequence();
-  assert.equal(seq.at(-2)!.kind, "square");
-  assert.equal(seq.at(-1)!.kind, "native");
+  assert.equal(attemptPercent(0, 13, false), 65);
+  assert.equal(attemptPercent(12, 13, true), 95);
+  for (let i = 0; i < 13; i++) assert.ok(attemptPercent(i, 13, true) <= 95);
 });

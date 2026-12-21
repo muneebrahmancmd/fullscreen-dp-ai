@@ -13,7 +13,22 @@
   var PAYLOAD_CAP_BYTES = 2 * 1024 * 1024;
   var SOURCE_LIMIT_BYTES = 40 * 1024 * 1024; // refuse to decode absurdly large files
   var SERVER_LIMIT_BYTES = 10 * 1024 * 1024; // the server's picture limit: a file this small may be sent as-is
-  var QUALITY_STEPS = [0.85, 0.75, 0.65, 0.55];
+  // Highest quality first: q0.95 is used unless the payload is over the 2 MB cap, then the next step down.
+  // Average colour of the opaque border pixels; white only when the border is fully transparent.
+  function edgeColourOf(imageData) {
+    var d = imageData.data, w = imageData.width, h = imageData.height;
+    var r = 0, g = 0, b = 0, n = 0;
+    function take(x, y) {
+      var i = (y * w + x) * 4;
+      if (d[i + 3] < 128) return;
+      r += d[i]; g += d[i + 1]; b += d[i + 2]; n++;
+    }
+    for (var x = 0; x < w; x++) { take(x, 0); take(x, h - 1); }
+    for (var y = 0; y < h; y++) { take(0, y); take(w - 1, y); }
+    if (!n) return { r: 255, g: 255, b: 255 };
+    return { r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n) };
+  }
+  var QUALITY_STEPS = [0.95, 0.92, 0.88, 0.85, 0.75, 0.65, 0.55];
   var START_TRIES = 5;
   var BACKOFF_MS = [1000, 2000, 4000, 8000];
 
@@ -197,12 +212,19 @@
     canvas.width = dims.width;
     canvas.height = dims.height;
     var ctx = canvas.getContext("2d", { alpha: false });
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, dims.width, dims.height);
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(bitmap.source, 0, 0, dims.width, dims.height);
+    // Flatten transparency onto the picture's own edge colour (never a white or black frame).
+    var flat = document.createElement("canvas");
+    flat.width = dims.width;
+    flat.height = dims.height;
+    var flatCtx = flat.getContext("2d", { willReadFrequently: true });
+    flatCtx.imageSmoothingEnabled = true;
+    flatCtx.imageSmoothingQuality = "high";
+    flatCtx.drawImage(bitmap.source, 0, 0, dims.width, dims.height);
     bitmap.close();
+    var edge = edgeColourOf(flatCtx.getImageData(0, 0, dims.width, dims.height));
+    ctx.fillStyle = "rgb(" + edge.r + "," + edge.g + "," + edge.b + ")";
+    ctx.fillRect(0, 0, dims.width, dims.height);
+    ctx.drawImage(flat, 0, 0);
 
     var encode = function (q) {
       return new Promise(function (resolve, reject) {

@@ -12,6 +12,10 @@ export const UNREADABLE_MESSAGE =
 
 export interface NormalizedPicture {
   buf: Buffer;
+  /** True when the input JPEG bytes were used unchanged (no re-encode). */
+  passthrough: boolean;
+  /** How transparency was flattened: "none" or the edge colour used. */
+  flatten: string;
   sourceFormat: string;
   sourceWidth: number;
   sourceHeight: number;
@@ -19,6 +23,29 @@ export interface NormalizedPicture {
   /** Frames in the source (1 for still images). Only the first frame is used. */
   pages: number;
   hadAlpha: boolean;
+}
+
+/** Widest picture kept (same rule as the browser: width 1080, ratio exact). Wider sources are scaled once, q95. */
+export const MAX_PICTURE_WIDTH = 1080;
+
+/**
+ * Average colour of the opaque border pixels. Used to flatten transparency onto the picture's own edge
+ * colour, so a transparent PNG or WebP never gets a white or black frame. Falls back to white when the
+ * border is fully transparent.
+ */
+export async function edgeColour(input: Buffer): Promise<{ r: number; g: number; b: number }> {
+  const { data, info } = await sharp(input, { pages: 1 }).rotate().ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const { width: w, height: h } = info;
+  let r = 0, g = 0, b = 0, n = 0;
+  const take = (x: number, y: number) => {
+    const i = (y * w + x) * 4;
+    if (data[i + 3]! < 128) return;
+    r += data[i]!; g += data[i + 1]!; b += data[i + 2]!; n++;
+  };
+  for (let x = 0; x < w; x++) { take(x, 0); take(x, h - 1); }
+  for (let y = 0; y < h; y++) { take(0, y); take(w - 1, y); }
+  if (n === 0) return { r: 255, g: 255, b: 255 };
+  return { r: Math.round(r / n), g: Math.round(g / n), b: Math.round(b / n) };
 }
 
 export class UnreadablePictureError extends Error {
@@ -55,20 +82,42 @@ export async function normalizeToJpeg(input: Buffer): Promise<NormalizedPicture>
   if (meta.orientation && meta.orientation >= 5) [w, h] = [h, w];
   if (!(w > 0 && h > 0)) throw new UnreadablePictureError("the picture has no size");
 
+  // Quality chain: a JPEG that is already sRGB, unrotated, opaque and at most 1080 px wide is passed through
+  // byte-for-byte (no second encode). Everything else is encoded ONCE at q95, downscaled to 1080 max, with
+  // alpha flattened onto the edge colour of the picture (never a white or black frame).
+  const passthrough = format === "jpeg"
+    && (!meta.orientation || meta.orientation === 1)
+    && (meta.space === "srgb" || meta.space === "rgb")
+    && meta.channels === 3
+    && !meta.hasAlpha
+    && w <= MAX_PICTURE_WIDTH;
   let buf: Buffer;
+  let flatten = "none";
   try {
-    // pages: 1 = first frame only (animated WebP becomes a still).
-    buf = await sharp(input, { pages: 1 })
-      .rotate()
-      .flatten({ background: { r: 255, g: 255, b: 255 } })
-      .toColourspace("srgb")
-      .jpeg({ quality: 95, chromaSubsampling: "4:2:0" })
-      .toBuffer();
+    if (passthrough) {
+      // Decode check only: a cut-off JPEG must still be refused.
+      await sharp(input).raw().toBuffer();
+      buf = input;
+    } else {
+      let pipeline = sharp(input, { pages: 1 }).rotate();
+      if (meta.hasAlpha) {
+        const bg = await edgeColour(input);
+        flatten = `edge rgb(${bg.r},${bg.g},${bg.b})`;
+        pipeline = pipeline.flatten({ background: bg });
+      }
+      buf = await pipeline
+        .resize({ width: MAX_PICTURE_WIDTH, withoutEnlargement: true, kernel: "lanczos3" })
+        .toColourspace("srgb")
+        .jpeg({ quality: 95, chromaSubsampling: "4:4:4" })
+        .toBuffer();
+    }
   } catch (err) {
     throw new UnreadablePictureError(`decode failed (${String((err as Error)?.message ?? err).slice(0, 80)})`);
   }
   return {
     buf,
+    passthrough,
+    flatten,
     sourceFormat: format,
     sourceWidth: w,
     sourceHeight: h,

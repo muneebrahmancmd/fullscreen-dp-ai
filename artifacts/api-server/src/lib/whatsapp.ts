@@ -11,7 +11,6 @@ import { qrToDataUrl } from "./qr.js";
 import { planPicture } from "./picture-ratio.js";
 import { variantSequence, renderVariant, pictureIq, PICTURE_PACE_MS, PICTURE_QUERY_TIMEOUT_MS, MAX_PICTURE_ATTEMPTS } from "./picture-variants.js";
 import { runPictureAttempts, type AttemptOutcome } from "./picture-attempts.js";
-import { Jimp } from "jimp";
 
 const socketGen = new WeakMap<LinkSocket, number>();
 const sockGen = (sock: LinkSocket): string => String(socketGen.get(sock) ?? "?");
@@ -417,36 +416,26 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     } catch (err) {
       planErr = err;
     }
-    const variants = plan ? variantSequence() : [];
-    const lidJid = (sock.authState.creds.me as { lid?: string } | undefined)?.lid;
+    const variants = plan ? variantSequence(plan) : [];
     log("picture variants planned", {
       count: variants.length,
       cap: MAX_PICTURE_ATTEMPTS,
       pacingMs: PICTURE_PACE_MS,
       queryTimeoutMs: PICTURE_QUERY_TIMEOUT_MS,
-      lidAvailable: Boolean(lidJid),
+      sourceRatio: plan ? Number(plan.sourceRatio.toFixed(4)) : null,
+      exactRatio: plan ? Number(plan.targetRatio.toFixed(4)) : null,
       order: variants.map((x) => x.name),
     });
     const outcome: AttemptOutcome = plan
       ? await runPictureAttempts({
         variants,
-        lidJid,
-        jimpAvailable: typeof Jimp === "function",
         render: async (v) => {
-          if (v.kind === "native") {
-            // Baileys' own path: generateProfilePicture crops to 640x640 (cover), quality 50.
-            return { buf: o.image, width: 640, height: 640, encoder: "baileys-sharp", fill: "baileys-cover" };
-          }
           const r = await renderVariant(o.image, plan!.sourceRatio, v);
-          return { buf: r.buf, width: r.width, height: r.height, encoder: r.encoder, fill: r.fill };
+          return { buf: r.buf, width: r.width, height: r.height, quality: r.quality, fill: r.fill, passthrough: r.passthrough };
         },
-        send: async (v, payload, target) => {
+        send: async (_v, payload) => {
           if (!sock.query) throw new Error("socket has no query function");
-          if (v.kind === "native") {
-            await sock.updateProfilePicture(jid, payload.buf);
-            return;
-          }
-          await sock.query(pictureIq(payload.buf, target));
+          await sock.query(pictureIq(payload.buf));
         },
         emit: (event, payload) => emit(event, payload),
         log: (msg, extra) => log(msg, extra),
@@ -460,7 +449,17 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       throw new WaFlowError("profile_failed", outcome.reason.slice(0, 160));
     }
     emit("step", { index: 4, status: "done" });
-    log("profile picture set", { variant: outcome.variant, width: outcome.width, height: outcome.height, attempts: outcome.attempts, accepted: true });
+    log("profile picture ACCEPTED", {
+      accepted: true,
+      variant: outcome.variant,
+      output: `${outcome.width}x${outcome.height}`,
+      ratio: outcome.ratio,
+      quality: outcome.quality,
+      KB: outcome.KB,
+      fill: outcome.fill,
+      passthrough: outcome.passthrough,
+      attempts: outcome.attempts,
+    });
 
     try {
       await withTimeout(sock.sendMessage(jid, {
@@ -470,7 +469,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     }
     log("profile picture set success; auto-unlinking device now (sock.logout)"); await unlink(sock, "dp_set_success"); if (terminating) return;
     emit("step", { index: 5, status: "done" });
-    emit("success", {});
+    emit("success", { variant: outcome.variant, width: outcome.width, height: outcome.height, ratio: outcome.ratio, quality: outcome.quality, KB: outcome.KB, attempts: outcome.attempts });
     log("success: DP set and auto-unlink finished (see auto-unlink logs above)");
   };
 
