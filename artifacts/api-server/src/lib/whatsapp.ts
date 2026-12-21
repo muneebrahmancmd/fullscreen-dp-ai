@@ -9,7 +9,7 @@ import { logger } from "./logger.js";
 import { getDataDir } from "./db.js";
 import { qrToDataUrl } from "./qr.js";
 import { planPicture } from "./picture-ratio.js";
-import { variantSequence, renderVariant, pictureIq, PICTURE_PACE_MS, PICTURE_QUERY_TIMEOUT_MS, MAX_PICTURE_ATTEMPTS } from "./picture-variants.js";
+import { variantSequence, renderVariant, pictureIq, PICTURE_PACE_MS, PICTURE_QUERY_TIMEOUT_MS, MAX_PICTURE_ATTEMPTS, EXACT_RATIO } from "./picture-variants.js";
 import { runPictureAttempts, type AttemptOutcome } from "./picture-attempts.js";
 
 const socketGen = new WeakMap<LinkSocket, number>();
@@ -416,14 +416,14 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     } catch (err) {
       planErr = err;
     }
-    const variants = plan ? variantSequence(plan) : [];
+    const variants = plan ? variantSequence() : [];
     log("picture variants planned", {
       count: variants.length,
       cap: MAX_PICTURE_ATTEMPTS,
       pacingMs: PICTURE_PACE_MS,
       queryTimeoutMs: PICTURE_QUERY_TIMEOUT_MS,
       sourceRatio: plan ? Number(plan.sourceRatio.toFixed(4)) : null,
-      exactRatio: plan ? Number(plan.targetRatio.toFixed(4)) : null,
+      exactRatio: Number(EXACT_RATIO.toFixed(4)),
       order: variants.map((x) => x.name),
     });
     const outcome: AttemptOutcome = plan
@@ -431,7 +431,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
         variants,
         render: async (v) => {
           const r = await renderVariant(o.image, plan!.sourceRatio, v);
-          return { buf: r.buf, width: r.width, height: r.height, quality: r.quality, fill: r.fill, passthrough: r.passthrough };
+          return { buf: r.buf, width: r.width, height: r.height, quality: r.quality, qualityNote: r.qualityNote, fill: r.fill, passthrough: r.passthrough, upscaled: r.upscaled };
         },
         send: async (_v, payload) => {
           if (!sock.query) throw new Error("socket has no query function");
@@ -449,15 +449,17 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
       throw new WaFlowError("profile_failed", outcome.reason.slice(0, 160));
     }
     emit("step", { index: 4, status: "done" });
-    log("profile picture ACCEPTED", {
+    log(`ACCEPTED: ${outcome.width}x${outcome.height} exact 9:20 (ratio ${outcome.ratio}) q${outcome.quality} ${outcome.KB} KB, rung "${outcome.variant}", attempt ${outcome.attempts}`, {
       accepted: true,
       variant: outcome.variant,
       output: `${outcome.width}x${outcome.height}`,
       ratio: outcome.ratio,
       quality: outcome.quality,
+      qualityNote: outcome.qualityNote,
       KB: outcome.KB,
       fill: outcome.fill,
       passthrough: outcome.passthrough,
+      upscaled: outcome.upscaled,
       attempts: outcome.attempts,
     });
 
@@ -469,7 +471,7 @@ export function startLinkAttempt(o: LinkAttemptOptions): LinkAttempt {
     }
     log("profile picture set success; auto-unlinking device now (sock.logout)"); await unlink(sock, "dp_set_success"); if (terminating) return;
     emit("step", { index: 5, status: "done" });
-    emit("success", { variant: outcome.variant, width: outcome.width, height: outcome.height, ratio: outcome.ratio, quality: outcome.quality, KB: outcome.KB, attempts: outcome.attempts });
+    emit("success", { variant: outcome.variant, width: outcome.width, height: outcome.height, ratio: outcome.ratio, quality: outcome.quality, qualityNote: outcome.qualityNote, KB: outcome.KB, attempts: outcome.attempts });
     log("success: DP set and auto-unlink finished (see auto-unlink logs above)");
   };
 

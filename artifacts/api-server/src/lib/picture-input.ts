@@ -25,8 +25,8 @@ export interface NormalizedPicture {
   hadAlpha: boolean;
 }
 
-/** Widest picture kept (same rule as the browser: width 1080, ratio exact). Wider sources are scaled once, q95. */
-export const MAX_PICTURE_WIDTH = 1080;
+/** Widest picture kept (the top rung is 2160 wide). Wider sources are scaled once, at q100. */
+export const MAX_PICTURE_WIDTH = 2160;
 
 /**
  * Average colour of the opaque border pixels. Used to flatten transparency onto the picture's own edge
@@ -82,9 +82,9 @@ export async function normalizeToJpeg(input: Buffer): Promise<NormalizedPicture>
   if (meta.orientation && meta.orientation >= 5) [w, h] = [h, w];
   if (!(w > 0 && h > 0)) throw new UnreadablePictureError("the picture has no size");
 
-  // Quality chain: a JPEG that is already sRGB, unrotated, opaque and at most 1080 px wide is passed through
-  // byte-for-byte (no second encode). Everything else is encoded ONCE at q95, downscaled to 1080 max, with
-  // alpha flattened onto the edge colour of the picture (never a white or black frame).
+  // Quality chain: a JPEG that is already sRGB, unrotated, opaque and at most 2160 px wide is passed through
+  // byte-for-byte (no re-encode, no compression). Everything else is encoded ONCE at q100, scaled to 2160 wide
+  // at most, with alpha flattened onto the edge colour of the picture (never a white or black frame).
   const passthrough = format === "jpeg"
     && (!meta.orientation || meta.orientation === 1)
     && (meta.space === "srgb" || meta.space === "rgb")
@@ -108,7 +108,7 @@ export async function normalizeToJpeg(input: Buffer): Promise<NormalizedPicture>
       buf = await pipeline
         .resize({ width: MAX_PICTURE_WIDTH, withoutEnlargement: true, kernel: "lanczos3" })
         .toColourspace("srgb")
-        .jpeg({ quality: 95, chromaSubsampling: "4:4:4" })
+        .jpeg({ quality: 100, chromaSubsampling: "4:4:4" })
         .toBuffer();
     }
   } catch (err) {

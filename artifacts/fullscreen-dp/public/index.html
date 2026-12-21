@@ -952,8 +952,8 @@
     socket.on('success', (payload) => {
       flowActive = false;
       if (payload && payload.variant) {
-        var q = payload.quality === 'as-received' ? 'as received (browser q0.95)' : 'q' + payload.quality;
-        document.getElementById('successDetail').textContent = 'Accepted: ' + payload.width + 'x' + payload.height + ' · ratio ' + payload.ratio + ' · ' + q + ' · ' + payload.KB + ' KB · ' + payload.variant;
+        var q = 'q' + payload.quality + (payload.qualityNote === 'estimated' ? ' (est.)' : '');
+        document.getElementById('successDetail').textContent = 'Accepted by WhatsApp: ' + payload.width + 'x' + payload.height + ' · exact 9:20 · ' + q + ' · ' + payload.KB + ' KB · rung ' + payload.variant;
       }
       stopCountdown();
       animatePct(100, () => {
